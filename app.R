@@ -2799,9 +2799,10 @@ ui <- dashboardPage(
       )
     ),
 
-   tabItem(
-  tabName = "home",
+  tabItems(
 
+    tabItem(
+      tabName = "home",
   fluidRow(
     box(
       width = 12,
@@ -4410,10 +4411,10 @@ ui <- dashboardPage(
             )
           )
         )
-      )
+     )
     )
   )
-
+  )
 # ============================================================
 # Server
 # ============================================================
