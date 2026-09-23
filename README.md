@@ -2,7 +2,7 @@
 
 <p align="center">
   <img
-    src="www/chemical_targetfindr_workflow.png"
+    src="www/chemical_targetfindr_workflow.PNG"
     alt="Chemical-Target FindR workflow infographic"
     width="1100"
   />
