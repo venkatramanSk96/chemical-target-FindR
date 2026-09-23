@@ -2706,6 +2706,42 @@ score_targets <- function(
     )
 }
 
+CTD_REFERENCE_PATH <- file.path(
+  "data",
+  "ctd",
+  "ctd_chemical_gene_reference.rds"
+)
+
+ctd_perturbagen_reference <- if (file.exists(CTD_REFERENCE_PATH)) {
+  readRDS(CTD_REFERENCE_PATH) |>
+    dplyr::transmute(
+      target = normalize_gene_symbol(target),
+      source = "CTD local perturbagen chemical-gene reference",
+      chemical = as.character(chemical),
+      chemical_key = as.character(chemical_key),
+      chemical_id = as.character(chemical_id),
+      interaction = as.character(interaction),
+      interaction_actions = as.character(interaction_actions),
+      organism = as.character(organism),
+      pubmed_ids = as.character(pubmed_ids),
+      reference_count = as.numeric(reference_count),
+      curated_flag = TRUE
+    )
+} else {
+  tibble::tibble(
+    target = character(),
+    source = character(),
+    chemical = character(),
+    chemical_key = character(),
+    chemical_id = character(),
+    interaction = character(),
+    interaction_actions = character(),
+    organism = character(),
+    pubmed_ids = character(),
+    reference_count = numeric(),
+    curated_flag = logical()
+  )
+}
 # ============================================================
 # UI
 # ============================================================
@@ -2799,131 +2835,130 @@ ui <- dashboardPage(
       )
     ),
 
-  tabItems(
+    tabItems(
+      tabItem(
+        tabName = "home",
+        fluidRow(
+          box(
+            width = 12,
+            title = "Chemical-Target FindR",
+            status = "primary",
+            solidHeader = TRUE,
 
-    tabItem(
-      tabName = "home",
-  fluidRow(
-    box(
-      width = 12,
-      title = "Chemical-Target FindR",
-      status = "primary",
-      solidHeader = TRUE,
+            h3(
+              "Integrated Multi-Chemical Toxicogenomics Target Prioritization"
+            ),
 
-      h3(
-        "Integrated Multi-Chemical Toxicogenomics Target Prioritization"
-      ),
+            p(
+              "Chemical-Target FindR integrates BMDExpress3 dose-response evidence, ",
+              "DESeq2 differential expression, connectivity mapping, pathway enrichment, ",
+              "and optional CTD chemical-gene evidence to prioritize candidate targets."
+            ),
 
-      p(
-        "Chemical-Target FindR integrates BMDExpress3 dose-response evidence, ",
-        "DESeq2 differential expression, connectivity mapping, pathway enrichment, ",
-        "and optional CTD chemical-gene evidence to prioritize candidate targets."
-      ),
+            tags$ul(
+              tags$li(
+                "Upload and align multi-chemical DESeq2, BMDExpress3, and optional CTD workbooks."
+              ),
+              tags$li(
+                "Build BMD-filtered transcriptomic signatures."
+              ),
+              tags$li(
+                "Run connectivity mapping, pathway enrichment, target extraction, and scoring."
+              ),
+              tags$li(
+                "Compare scored target profiles across multiple chemicals."
+              )
+            ),
 
-      tags$ul(
-        tags$li(
-          "Upload and align multi-chemical DESeq2, BMDExpress3, and optional CTD workbooks."
+            hr(),
+
+            tags$h4("Workflow overview"),
+
+            tags$div(
+              style = paste(
+                "width: 100%;",
+                "overflow-x: auto;",
+                "padding: 15px;",
+                "border: 1px solid #d2d6de;",
+                "background-color: #ffffff;",
+                "display: flex;",
+                "justify-content: center;"
+              ),
+
+              tags$img(
+                src = "Chemical TargetFindR info.png",
+                alt = "Chemical-Target FindR workflow infographic",
+                style = paste(
+                  "display: block;",
+                  "width: auto;",
+                  "max-width: 100%;",
+                  "height: auto;",
+                  "max-height: 1000px;"
+                )
+              )
+            ),
+
+            br(),
+
+            tags$div(
+              style = "text-align: center;",
+
+              tags$a(
+                href = "Chemical TargetFindR info.png",
+                target = "_blank",
+                class = "btn btn-primary",
+                icon("image"),
+                "Open workflow infographic in a new tab"
+              ),
+
+              tags$span(" "),
+
+              tags$a(
+                href = "Chemical TargetFindR info.png",
+                download = "Chemical TargetFindR info.png",
+                class = "btn btn-default",
+                icon("download"),
+                "Download workflow infographic"
+              )
+            )
+          )
         ),
-        tags$li(
-          "Build BMD-filtered transcriptomic signatures."
-        ),
-        tags$li(
-          "Run connectivity mapping, pathway enrichment, target extraction, and scoring."
-        ),
-        tags$li(
-          "Compare scored target profiles across multiple chemicals."
-        )
-      ),
 
-      hr(),
+        fluidRow(
+          box(
+            width = 12,
+            title = "Recommended workflow",
+            status = "info",
+            solidHeader = TRUE,
 
-      tags$h4("Workflow overview"),
+            tags$ol(
+              tags$li(
+                "Upload DESeq2, BMDExpress3, and optional CTD evidence."
+              ),
+              tags$li(
+                "Review chemical-sheet alignment and select chemicals."
+              ),
+              tags$li(
+                "Build BMD-filtered signatures."
+              ),
+              tags$li(
+                "Run connectivity mapping and pathway enrichment."
+              ),
+              tags$li(
+                "Extract targets and score target evidence."
+              ),
+              tags$li(
+                "Use Comparative Analysis for multi-chemical interpretation."
+              )
+            ),
 
-      tags$div(
-        style = paste(
-          "width: 100%;",
-          "overflow-x: auto;",
-          "padding: 15px;",
-          "border: 1px solid #d2d6de;",
-          "background-color: #ffffff;",
-          "display: flex;",
-          "justify-content: center;"
-        ),
-
-        tags$img(
-          src = "Chemical TargetFindR info.png",
-          alt = "Chemical-Target FindR workflow infographic",
-          style = paste(
-            "display: block;",
-            "width: auto;",
-            "max-width: 100%;",
-            "height: auto;",
-            "max-height: 1000px;"
+            p(
+              tags$strong("Research-use disclaimer: "),
+              "Results prioritize hypotheses and do not establish causal target validity."
+            )
           )
         )
       ),
-
-      br(),
-
-      tags$div(
-        style = "text-align: center;",
-
-        tags$a(
-          href = "Chemical TargetFindR info.png",
-          target = "_blank",
-          class = "btn btn-primary",
-          icon("image"),
-          "Open workflow infographic in a new tab"
-        ),
-
-        tags$span(" "),
-
-        tags$a(
-          href = "Chemical TargetFindR info.png",
-          download = "Chemical TargetFindR info.png",
-          class = "btn btn-default",
-          icon("download"),
-          "Download workflow infographic"
-        )
-      )
-    )
-  ),
-
-  fluidRow(
-    box(
-      width = 12,
-      title = "Recommended workflow",
-      status = "info",
-      solidHeader = TRUE,
-
-      tags$ol(
-        tags$li(
-          "Upload DESeq2, BMDExpress3, and optional CTD evidence."
-        ),
-        tags$li(
-          "Review chemical-sheet alignment and select chemicals."
-        ),
-        tags$li(
-          "Build BMD-filtered signatures."
-        ),
-        tags$li(
-          "Run connectivity mapping and pathway enrichment."
-        ),
-        tags$li(
-          "Extract targets and score target evidence."
-        ),
-        tags$li(
-          "Use Comparative Analysis for multi-chemical interpretation."
-        )
-      ),
-
-      p(
-        tags$strong("Research-use disclaimer: "),
-        "Results prioritize hypotheses and do not establish causal target validity."
-      )
-    )
-  )
-),
       tabItem(
         tabName = "upload",
 
@@ -3617,9 +3652,14 @@ ui <- dashboardPage(
 
           box(
             width = 4,
-            title = "Matched CTD chemical-gene evidence",
+            title = "User chemical CTD chemical-gene evidence",
             status = "info",
             solidHeader = TRUE,
+            helpText(
+              "This table shows CTD evidence for the selected experimental chemical only. ",
+              "It is separate from the global CTD perturbagen reference used to map ",
+              "connectivity hit compounds to candidate genes."
+            ),
             DTOutput("ctd_targets_table")
           )
         )
@@ -4411,10 +4451,10 @@ ui <- dashboardPage(
             )
           )
         )
-     )
+      )
     )
   )
-  )
+)
 # ============================================================
 # Server
 # ============================================================
@@ -5028,7 +5068,9 @@ server <- function(input, output, session) {
     if (is.null(result$reference_evidence)) {
       result$reference_evidence <- tibble::tibble()
     }
-
+if (is.null(result$user_ctd_evidence)) {
+  result$user_ctd_evidence <- tibble::tibble()
+}
     if (is.null(result$scored_targets)) {
       result$scored_targets <- tibble::tibble()
     }
@@ -5049,8 +5091,13 @@ server <- function(input, output, session) {
     rv$connectivity_compounds <- result$connectivity_compounds
     rv$conn_targets <- result$connectivity_targets
     rv$pathway_targets <- result$pathway_targets
-    rv$ctd_records <- result$reference_evidence
-    rv$ctd_targets <- result$reference_evidence
+    # Global/reference evidence can still be retained internally for scoring.
+rv$ctd_records <- result$reference_evidence
+
+# The legacy Target-tab CTD table should display only records for the
+# user-selected experimental chemical.
+rv$ctd_targets <- result$user_ctd_evidence %||%
+  tibble::tibble()
     rv$scored_targets <- result$scored_targets
 
     rv$connectivity_log <- paste(
@@ -5094,7 +5141,16 @@ server <- function(input, output, session) {
       "\nPathway targets:",
       nrow(result$pathway_targets),
       "\nMatched CTD chemical-gene evidence rows:",
-      nrow(result$reference_evidence)
+      "\nUser chemical CTD evidence rows:",
+      nrow(
+        result$user_ctd_evidence %||%
+          tibble::tibble()
+      ),
+      "\nGlobal perturbagen-reference evidence rows:",
+      nrow(
+        result$reference_evidence %||%
+          tibble::tibble()
+      )
     )
 
     invisible(NULL)
@@ -6832,6 +6888,7 @@ output$comparative_pathway_plot <- renderPlot({
         result$connectivity_targets <- tibble::tibble()
         result$pathway_targets <- tibble::tibble()
         result$reference_evidence <- tibble::tibble()
+        result$user_ctd_evidence <- tibble::tibble()
         result$scored_targets <- tibble::tibble()
         result$exploratory <- FALSE
 
@@ -7492,8 +7549,9 @@ output$connectivity_plot <- renderPlotly({
         }
 
         ctd_records <- tibble::tibble()
+        user_ctd_evidence <- tibble::tibble()
         result$exploratory <- FALSE
-
+        
         if (is.null(inputs$ctd) || nrow(inputs$ctd) == 0) {
           result$exploratory <- TRUE
 
@@ -7529,13 +7587,42 @@ output$connectivity_plot <- renderPlotly({
           } else {
             ctd_records <- ctd_result
 
+            # Keep only evidence for the selected experimental chemical in the
+            # legacy "Matched CTD chemical-gene evidence" display table.
+            #
+            # This is intentionally separate from any global CTD perturbagen
+            # reference database used to map connectivity compounds.
+            experimental_chemical_key <- normalize_chemical_name(
+              result$chemical_name
+            )
+
+            user_ctd_evidence <- ctd_records |>
+              dplyr::filter(
+                chemical_key == experimental_chemical_key
+              )
+
+            if (nrow(user_ctd_evidence) == 0) {
+              result$warnings <- unique(
+                c(
+                  result$warnings,
+                  paste(
+                    "The uploaded CTD worksheet was parsed, but no CTD records ",
+                    "matched the selected experimental chemical name:",
+                    result$chemical_name
+                  )
+                )
+              )
+            }
+
             set_stage_status(
               chemical_key,
               "reference_evidence",
               "completed",
               paste(
                 nrow(ctd_records),
-                "CTD chemical-gene records parsed."
+                "CTD chemical-gene records parsed;",
+                nrow(user_ctd_evidence),
+                "record(s) matched the experimental chemical."
               )
             )
           }
@@ -7558,36 +7645,42 @@ output$connectivity_plot <- renderPlotly({
 
         connectivity_targets <- map_connectivity_compounds_to_ctd(
           connectivity_compounds = connectivity_compounds,
-          ctd_records = ctd_records
+          ctd_records = ctd_perturbagen_reference
         )
 
-        matched_reference_evidence <- tibble::tibble()
+       matched_reference_evidence <- if (
+        nrow(connectivity_targets) > 0 &&
+          nrow(ctd_perturbagen_reference) > 0
+      ) {
+        matched_perturbagen_keys <- connectivity_compounds |>
+          dplyr::semi_join(
+            connectivity_targets |>
+              dplyr::distinct(perturbagen),
+            by = c("perturbagen" = "perturbagen")
+          ) |>
+          dplyr::pull(perturbagen_key) |>
+          unique()
 
-        if (
-          nrow(connectivity_targets) > 0 &&
-            nrow(ctd_records) > 0
-        ) {
-          matched_compounds <- unique(
-            connectivity_targets$perturbagen
+        ctd_perturbagen_reference |>
+          dplyr::filter(
+            chemical_key %in% matched_perturbagen_keys
           )
-
-          matched_keys <- connectivity_compounds |>
-            dplyr::filter(
-              perturbagen %in% matched_compounds
-            ) |>
-            dplyr::pull(perturbagen_key) |>
-            unique()
-
-          matched_reference_evidence <- ctd_records |>
-            dplyr::filter(
-              chemical_key %in% matched_keys
-            )
-        }
+      } else {
+        tibble::tibble()
+      }
 
         result$connectivity_compounds <- connectivity_compounds
         result$connectivity_targets <- connectivity_targets
         result$pathway_targets <- pathway_targets
+
+        # Global perturbagen-reference CTD evidence remains available for
+        # connectivity-supported target logic/scoring.
         result$reference_evidence <- matched_reference_evidence
+
+        # User-uploaded CTD evidence for the experimental chemical itself is
+        # retained separately for display in the Target tab.
+        result$user_ctd_evidence <- user_ctd_evidence
+
         result$scored_targets <- tibble::tibble()
 
         result
