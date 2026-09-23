@@ -1,0 +1,4 @@
+chemical,normalized_key,deseq2_rows,bmdexpress_rows,ctd_rows
+Acetaminophen,acetaminophen,150,150,122
+Benzo[a]pyrene,benzo_a_pyrene,150,150,122
+Lead acetate,lead_acetate,150,150,122
