@@ -104,14 +104,14 @@ The application preserves worksheet names and creates normalized chemical keys f
 
 Example worksheet names:
 
-Acetaminophen
-Benzo[a]pyrene
-Lead acetate
+- Acetaminophen
+- Benzo[a]pyrene
+- Lead acetate
+  
 These normalize approximately to:
-
-acetaminophen
-benzo_a_pyrene
-lead_acetate
+- acetaminophen
+- benzo_a_pyrene
+- lead_acetate
 
 #### Optional experimental-chemical CTD workbook
 An optional CTD workbook can contain direct CTD chemical-gene evidence for each experimental chemical.
