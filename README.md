@@ -18,9 +18,9 @@ Quick Start Workflow
 Clone or download this repository.
 Open R or RStudio/Positron in the project directory containing app.R.
 Install required R packages:
-source("install_dependencies.R")
+```source("install_dependencies.R")```
 Install required Bioconductor packages if not already available:
-if (!requireNamespace("BiocManager", quietly = TRUE)) {
+```if (!requireNamespace("BiocManager", quietly = TRUE)) {
   install.packages("BiocManager")
 }
 
@@ -34,11 +34,12 @@ Optional packages:
 install.packages(c(
   "ComplexUpset",
   "writexl"
-))
+))```
+
 drugfindR is required only when using live iLINCS/drugfindR connectivity mapping. The app can still be used with externally uploaded connectivity results.
 
 Launch the application:
-shiny::runApp()
+```shiny::runApp()```
 2. Build the local global CTD perturbagen reference database
 The app uses a local CTD chemical-gene reference database to map connectivity perturbagens to associated genes. This is distinct from the optional experimental-chemical CTD workbook uploaded in the app.
 
@@ -52,7 +53,7 @@ or:
 
 data/ctd/CTD_chem_gene_ixns.tsv
 Run the preprocessing script:
-source("data/ctd/build_ctd_chemical_gene_reference.R")
+```source("data/ctd/build_ctd_chemical_gene_reference.R")```
 This creates:
 
 data/ctd/ctd_chemical_gene_reference.rds
