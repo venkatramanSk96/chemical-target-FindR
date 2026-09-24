@@ -141,4 +141,6 @@ The app can still build signatures, run pathway enrichment, perform connectivity
 6. Extract connectivity-supported and pathway-associated target genes.
 7. Score targets using connectivity, pathway, CTD, and transcriptomic evidence.
 8. Compare completed chemical results in Comparative Analysis.
-Research-use disclaimer: Chemical-Target FindR prioritizes candidate genes and mechanistic hypotheses from integrated evidence. Results do not establish direct binding, causal target validity, toxicity mechanism, or identical biological mechanism between chemicals.
+
+
+**Research-use disclaimer:** Chemical-Target FindR prioritizes candidate genes and mechanistic hypotheses from integrated evidence. Results do not establish direct binding, causal target validity, toxicity mechanism, or identical biological mechanism between chemicals.
