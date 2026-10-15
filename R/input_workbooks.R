@@ -405,20 +405,82 @@ read_tabular_upload <- function(
 }
 
 .input_manifest_for_alignment <- function(input_object, prefix) {
-  if (is.null(input_object)) {
-    return(tibble::tibble(
-      chemical_key = character(),
-      !!paste0(prefix, "_sheet_name") := character(),
-      !!paste0("has_", prefix) := logical()
-    ))
+  valid_prefixes <- c(
+    "deseq2",
+    "bmdexpress",
+    "ctd"
+  )
+
+  if (!prefix %in% valid_prefixes) {
+    stop(
+      "Unsupported alignment prefix: ",
+      prefix
+    )
   }
 
-  input_object$manifest |>
-    dplyr::filter(read_status == "ok") |>
+  # Return an empty table with stable expected names when no input exists.
+  if (is.null(input_object)) {
+    if (identical(prefix, "deseq2")) {
+      return(
+        tibble::tibble(
+          chemical_key = character(),
+          deseq2_sheet_name = character(),
+          has_deseq2 = logical()
+        )
+      )
+    }
+
+    if (identical(prefix, "bmdexpress")) {
+      return(
+        tibble::tibble(
+          chemical_key = character(),
+          bmdexpress_sheet_name = character(),
+          has_bmdexpress = logical()
+        )
+      )
+    }
+
+    return(
+      tibble::tibble(
+        chemical_key = character(),
+        ctd_sheet_name = character(),
+        has_ctd = logical()
+      )
+    )
+  }
+
+  manifest <- input_object$manifest |>
+    dplyr::filter(
+      read_status == "ok"
+    )
+
+  if (identical(prefix, "deseq2")) {
+    return(
+      manifest |>
+        dplyr::transmute(
+          chemical_key = as.character(chemical_key),
+          deseq2_sheet_name = as.character(original_sheet_name),
+          has_deseq2 = TRUE
+        )
+    )
+  }
+
+  if (identical(prefix, "bmdexpress")) {
+    return(
+      manifest |>
+        dplyr::transmute(
+          chemical_key = as.character(chemical_key),
+          bmdexpress_sheet_name = as.character(original_sheet_name),
+          has_bmdexpress = TRUE
+        )
+    )
+  }
+
+  manifest |>
     dplyr::transmute(
-      chemical_key,
-      !!paste0(prefix, "_sheet_name") := original_sheet_name,
-      !!paste0("has_", prefix) := TRUE
+      chemical_key = as.character(chemical_key),
+      ctd_sheet_name = as.character(original_sheet_name),
+      has_ctd = TRUE
     )
 }
 
@@ -427,62 +489,127 @@ read_tabular_upload <- function(
 #' CTD is optional and does not determine signature readiness.
 validate_workbook_alignment <- function(
   deg_input,
-  bmd_input,
+  bmd_input = NULL,
   ctd_input = NULL
 ) {
-  deg_tbl <- .input_manifest_for_alignment(deg_input, "deseq2")
-  bmd_tbl <- .input_manifest_for_alignment(bmd_input, "bmdexpress")
-  ctd_tbl <- .input_manifest_for_alignment(ctd_input, "ctd")
+  deg_tbl <- .input_manifest_for_alignment(
+    deg_input,
+    "deseq2"
+  )
 
-  all_keys <- sort(unique(c(
-    deg_tbl$chemical_key,
-    bmd_tbl$chemical_key,
-    ctd_tbl$chemical_key
-  )))
+  bmd_tbl <- .input_manifest_for_alignment(
+    bmd_input,
+    "bmdexpress"
+  )
+
+  ctd_tbl <- .input_manifest_for_alignment(
+    ctd_input,
+    "ctd"
+  )
+
+  all_keys <- sort(
+    unique(
+      c(
+        deg_tbl$chemical_key,
+        bmd_tbl$chemical_key,
+        ctd_tbl$chemical_key
+      )
+    )
+  )
 
   if (length(all_keys) == 0) {
-    return(tibble::tibble(
-      chemical_key = character(),
-      deseq2_sheet_name = character(),
-      bmdexpress_sheet_name = character(),
-      ctd_sheet_name = character(),
-      has_deseq2 = logical(),
-      has_bmdexpress = logical(),
-      has_ctd = logical(),
-      ready_for_signature = logical(),
-      validation_status = character(),
-      warning = character()
-    ))
+    return(
+      tibble::tibble(
+        chemical_key = character(),
+        deseq2_sheet_name = character(),
+        bmdexpress_sheet_name = character(),
+        ctd_sheet_name = character(),
+        has_deseq2 = logical(),
+        has_bmdexpress = logical(),
+        has_ctd = logical(),
+        ready_for_signature = logical(),
+        ready_for_bmd_signature = logical(),
+        validation_status = character(),
+        warning = character()
+      )
+    )
   }
 
-  base <- tibble::tibble(chemical_key = all_keys)
-
-  alignment <- base |>
-    dplyr::left_join(deg_tbl, by = "chemical_key") |>
-    dplyr::left_join(bmd_tbl, by = "chemical_key") |>
-    dplyr::left_join(ctd_tbl, by = "chemical_key") |>
+  alignment <- tibble::tibble(
+    chemical_key = all_keys
+  ) |>
+    dplyr::left_join(
+      deg_tbl,
+      by = "chemical_key"
+    ) |>
+    dplyr::left_join(
+      bmd_tbl,
+      by = "chemical_key"
+    ) |>
+    dplyr::left_join(
+      ctd_tbl,
+      by = "chemical_key"
+    ) |>
     dplyr::mutate(
-      has_deseq2 = dplyr::coalesce(has_deseq2, FALSE),
-      has_bmdexpress = dplyr::coalesce(has_bmdexpress, FALSE),
-      has_ctd = dplyr::coalesce(has_ctd, FALSE),
-      ready_for_signature = has_deseq2 & has_bmdexpress,
-      validation_status = dplyr::case_when(
-        ready_for_signature ~ "ready",
-        !has_deseq2 & !has_bmdexpress ~ "ctd_only_unmatched",
-        !has_deseq2 ~ "missing_deseq2",
-        !has_bmdexpress ~ "missing_bmdexpress",
-        TRUE ~ "invalid"
+      has_deseq2 = dplyr::coalesce(
+        has_deseq2,
+        FALSE
       ),
+
+      has_bmdexpress = dplyr::coalesce(
+        has_bmdexpress,
+        FALSE
+      ),
+
+      has_ctd = dplyr::coalesce(
+        has_ctd,
+        FALSE
+      ),
+
+      # DESeq2-only signatures are allowed.
+      ready_for_signature = has_deseq2,
+
+      # BMD mode requires both DESeq2 and BMDExpress.
+      ready_for_bmd_signature = has_deseq2 & has_bmdexpress,
+
+      validation_status = dplyr::case_when(
+        has_deseq2 & has_bmdexpress ~
+          "ready_bmd_or_deg_only",
+
+        has_deseq2 & !has_bmdexpress ~
+          "ready_deg_only",
+
+        !has_deseq2 & has_bmdexpress ~
+          "missing_deseq2",
+
+        !has_deseq2 & !has_bmdexpress & has_ctd ~
+          "ctd_only_unmatched",
+
+        TRUE ~
+          "missing_deseq2"
+      ),
+
       warning = dplyr::case_when(
-        ready_for_signature & !has_ctd ~
-          "CTD is not available for this chemical; signature analysis remains available.",
+        has_deseq2 & !has_bmdexpress ~
+          paste(
+            "BMDExpress data are unavailable.",
+            "DESeq2-only signature mode is available."
+          ),
+
+        has_deseq2 & has_bmdexpress & !has_ctd ~
+          paste(
+            "CTD is unavailable for this chemical.",
+            "Signature, connectivity, and pathway analysis remain available."
+          ),
+
         !has_deseq2 & has_bmdexpress ~
           "BMDExpress worksheet has no matching DESeq2 worksheet.",
-        has_deseq2 & !has_bmdexpress ~
-          "DESeq2 worksheet has no matching BMDExpress worksheet.",
+
         !has_deseq2 & !has_bmdexpress & has_ctd ~
-          "CTD worksheet has no matching DESeq2/BMDExpress pair.",
-        TRUE ~ NA_character_
+          "CTD worksheet has no matching DESeq2 worksheet.",
+
+        TRUE ~
+          NA_character_
       )
     ) |>
     dplyr::select(
@@ -494,6 +621,7 @@ validate_workbook_alignment <- function(
       has_bmdexpress,
       has_ctd,
       ready_for_signature,
+      ready_for_bmd_signature,
       validation_status,
       warning
     )

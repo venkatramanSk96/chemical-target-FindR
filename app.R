@@ -849,7 +849,96 @@ build_ranked_signature <- function(
 
   sig
 }
+build_deseq2_only_signature <- function(
+  deg_df,
+  deg_fdr_cutoff = 0.05,
+  min_abs_logfc = 0,
+  max_genes = 500
+) {
+  deg <- normalize_deseq2_deg(deg_df)
 
+  sig <- deg |>
+    dplyr::transmute(
+      gene = as.character(gene),
+      BMD = NA_real_,
+      BMDL = NA_real_,
+      BMDU = NA_real_,
+      logFC = as.numeric(deg_logFC),
+      pvalue = as.numeric(deg_pvalue),
+      FDR = as.numeric(deg_FDR),
+      bmd_pvalue = NA_real_,
+      bmd_FDR = NA_real_,
+      best_model = NA_character_,
+      model_fit_pvalue = NA_real_
+    ) |>
+    dplyr::filter(
+      !is.na(gene),
+      gene != "",
+      !is.na(logFC),
+      !is.na(pvalue),
+      !is.na(FDR),
+      FDR <= deg_fdr_cutoff,
+      abs(logFC) >= min_abs_logfc
+    ) |>
+    dplyr::mutate(
+      direction = dplyr::case_when(
+        logFC > 0 ~ "up",
+        logFC < 0 ~ "down",
+        TRUE ~ "neutral"
+      ),
+      rank_score = sign(logFC) * safe_neglog10(FDR),
+      abs_rank_score = abs(rank_score)
+    ) |>
+    dplyr::filter(
+      direction != "neutral"
+    ) |>
+    dplyr::arrange(
+      dplyr::desc(abs_rank_score)
+    )
+
+  if (
+    !is.null(max_genes) &&
+      nrow(sig) > max_genes
+  ) {
+    sig <- sig |>
+      dplyr::slice_head(n = max_genes)
+  }
+
+  diagnostic_counts <- tibble::tibble(
+    step = c(
+      "deseq2_total_rows",
+      "deseq2_pass_fdr_filter",
+      "deseq2_pass_logfc_filter",
+      "final_signature_genes",
+      "final_up_genes",
+      "final_down_genes"
+    ),
+    n = c(
+      nrow(deg),
+      sum(deg$deg_FDR <= deg_fdr_cutoff, na.rm = TRUE),
+      sum(
+        deg$deg_FDR <= deg_fdr_cutoff &
+          abs(deg$deg_logFC) >= min_abs_logfc,
+        na.rm = TRUE
+      ),
+      nrow(sig),
+      sum(sig$direction == "up"),
+      sum(sig$direction == "down")
+    )
+  )
+
+  attr(sig, "diagnostic_counts") <- diagnostic_counts
+
+  attr(sig, "selected_columns") <- list(
+    signature_mode = "DESeq2-only",
+    deg_selected_columns = attr(
+      deg,
+      "selected_columns"
+    )
+  )
+
+  sig
+}
 # ============================================================
 # Connectivity input preparation
 # ============================================================
@@ -2624,7 +2713,12 @@ score_targets <- function(
       target = gene
     ) |>
     dplyr::summarise(
-      BMD = min(BMD, na.rm = TRUE),
+      BMD = if (all(is.na(BMD))) {
+        NA_real_
+      } else {
+        min(BMD, na.rm = TRUE)
+      },
+      ,
 
       logFC = logFC[
         which.max(abs(logFC))
@@ -3020,7 +3114,7 @@ ui <- dashboardPage(
 
             fileInput(
               "bmd_file",
-              "BMDExpress3 gene-level results",
+              "Optional BMDExpress3 gene-level results",
               accept = c(
                 ".csv",
                 ".tsv",
@@ -3034,7 +3128,10 @@ ui <- dashboardPage(
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
               )
             ),
-
+            helpText(
+              "BMDExpress3 data are optional. If unavailable, use the ",
+              "DESeq2-only signature mode on the Signature tab."
+            ),
             fileInput(
               "ctd_file",
               "Optional CTD chemical-gene interactions",
@@ -3090,7 +3187,6 @@ ui <- dashboardPage(
             ),
 
             helpText(
-              "Phase 1 preserves the existing downstream single-chemical workflow. ",
               "Select exactly one matched chemical before building a signature. ",
               "Multi-selection and all-matched selection are stored for later batch-analysis phases."
             ),
@@ -3107,7 +3203,7 @@ ui <- dashboardPage(
             solidHeader = TRUE,
 
             helpText(
-              "A chemical is ready when both DESeq2 and BMDExpress3 are present. ",
+              "A chemical is ready when either DESeq2 or BMDExpress3 results are present. ",
               "CTD is optional and does not determine signature readiness."
             ),
 
@@ -3176,25 +3272,56 @@ ui <- dashboardPage(
             title = "Signature filters",
             status = "primary",
             solidHeader = TRUE,
-
-            numericInput(
-              "fdr_cutoff",
-              "BMDExpress FDR cutoff",
-              value = 0.05,
-              min = 0,
-              max = 1,
-              step = 0.01
+            radioButtons(
+              "signature_mode",
+              "Signature construction mode",
+              choices = c(
+                "BMD-filtered DESeq2 signature" = "bmd_filtered",
+                "DESeq2-only signature" = "deg_only"
+              ),
+              selected = "bmd_filtered"
             ),
 
-            numericInput(
-              "p_cutoff",
-              "BMDExpress p-value cutoff",
-              value = 0.05,
-              min = 0,
-              max = 1,
-              step = 0.01
+            helpText(
+              "BMD-filtered mode requires matched BMDExpress3 data. ",
+              "DESeq2-only mode filters genes using DESeq2 FDR and absolute log2FC."
             ),
 
+            conditionalPanel(
+              condition = "input.signature_mode == 'bmd_filtered'",
+
+              numericInput(
+                "fdr_cutoff",
+                "BMDExpress FDR cutoff",
+                value = 0.05,
+                min = 0,
+                max = 1,
+                step = 0.01
+              ),
+
+              numericInput(
+                "p_cutoff",
+                "BMDExpress p-value cutoff",
+                value = 0.05,
+                min = 0,
+                max = 1,
+                step = 0.01
+              )
+            ),
+
+            conditionalPanel(
+              condition = "input.signature_mode == 'deg_only'",
+
+              numericInput(
+                "deg_fdr_cutoff",
+                "DESeq2 adjusted p-value / FDR cutoff",
+                value = 0.05,
+                min = 0,
+                max = 1,
+                step = 0.01
+              )
+            ),
+            
             numericInput(
               "min_abs_logfc",
               "Minimum absolute DESeq2 log2FC",
@@ -3249,7 +3376,7 @@ ui <- dashboardPage(
         fluidRow(
           box(
             width = 12,
-            title = "BMD-filtered DESeq2 signature",
+            title = "DESeq2 signature",
             status = "info",
             solidHeader = TRUE,
             DTOutput("signature_table")
@@ -4351,6 +4478,13 @@ ui <- dashboardPage(
               "to keep genes with dose-response evidence before connectivity ",
               "mapping and target prioritization."
             ),
+            p(
+  tags$strong("DESeq2-only mode: "),
+  "When BMDExpress3 input is unavailable, the app can build a signature ",
+  "using DESeq2 adjusted p-value/FDR and absolute log2 fold change. ",
+  "Results from this mode are not BMD-supported and should be interpreted ",
+  "as transcriptomic evidence without dose-response filtering."
+),
             tags$ul(
               tags$li(
                 "Required gene column examples: gene, gene_symbol, symbol"
@@ -4474,6 +4608,7 @@ server <- function(input, output, session) {
       has_bmdexpress = logical(),
       has_ctd = logical(),
       ready_for_signature = logical(),
+      ready_for_bmd_signature = logical(),
       validation_status = character(),
       warning = character()
     ),
@@ -6839,48 +6974,90 @@ output$comparative_pathway_plot <- renderPlot({
       chemical_keys = chemical_keys,
       stage = "signature_construction",
       stage_label = "Signature construction",
+
       stage_function = function(chemical_key, result) {
         inputs <- get_chemical_inputs(chemical_key)
 
-        if (is.null(inputs$deg) || nrow(inputs$deg) == 0) {
-          stop("DESeq2 input is unavailable or contains zero rows.")
+        if (
+          is.null(inputs$deg) ||
+            nrow(inputs$deg) == 0
+        ) {
+          stop(
+            "DESeq2 input is unavailable or contains zero rows."
+          )
         }
 
-        if (is.null(inputs$bmd) || nrow(inputs$bmd) == 0) {
-          stop("BMDExpress3 input is unavailable or contains zero rows.")
-        }
+        signature_mode <- input$signature_mode %||%
+          "bmd_filtered"
 
         set_stage_status(
           chemical_key,
           "input_validation",
           "running",
-          "Validating DESeq2 and BMDExpress3 input."
+          "Validating input for selected signature mode."
         )
 
-        set_stage_status(
-          chemical_key,
-          "input_validation",
-          "completed",
-          "DESeq2 and BMDExpress3 input validated."
-        )
+        if (identical(signature_mode, "bmd_filtered")) {
+          if (
+            is.null(inputs$bmd) ||
+              nrow(inputs$bmd) == 0
+          ) {
+            stop(
+              "BMD-filtered signature mode requires matched BMDExpress3 data. ",
+              "Upload BMDExpress3 data or select DESeq2-only signature mode."
+            )
+          }
 
-        signature <- build_ranked_signature(
-          bmd_df = inputs$bmd,
-          deg_df = inputs$deg,
-          fdr_cutoff = input$fdr_cutoff,
-          p_cutoff = input$p_cutoff,
-          min_abs_logfc = input$min_abs_logfc,
-          max_genes = input$max_genes
-        )
+          set_stage_status(
+            chemical_key,
+            "input_validation",
+            "completed",
+            "DESeq2 and BMDExpress3 input validated."
+          )
+
+          signature <- build_ranked_signature(
+            bmd_df = inputs$bmd,
+            deg_df = inputs$deg,
+            fdr_cutoff = input$fdr_cutoff,
+            p_cutoff = input$p_cutoff,
+            min_abs_logfc = input$min_abs_logfc,
+            max_genes = input$max_genes
+          )
+
+          signature_mode_label <- "BMD-filtered DESeq2"
+        } else {
+          set_stage_status(
+            chemical_key,
+            "input_validation",
+            "completed_with_warning",
+            message = paste(
+              "DESeq2-only signature mode selected. ",
+              "No BMDExpress filtering was applied."
+            ),
+            warning = "Results are not BMD-supported."
+          )
+
+          signature <- build_deseq2_only_signature(
+            deg_df = inputs$deg,
+            deg_fdr_cutoff = input$deg_fdr_cutoff,
+            min_abs_logfc = input$min_abs_logfc,
+            max_genes = input$max_genes
+          )
+
+          signature_mode_label <- "DESeq2-only"
+        }
 
         if (nrow(signature) == 0) {
           stop(
-            "No genes passed the BMD and DESeq2 intersection filters."
+            "No genes passed the selected signature filters."
           )
         }
 
-        # New signature invalidates all downstream derived results.
+        attr(signature, "signature_mode") <- signature_mode_label
+
+        # New signature invalidates downstream derived results.
         result$signature <- signature
+        result$signature_mode <- signature_mode_label
         result$connectivity <- NULL
         result$pathway_object <- NULL
         result$pathway_table <- tibble::tibble()
@@ -6890,7 +7067,10 @@ output$comparative_pathway_plot <- renderPlot({
         result$reference_evidence <- tibble::tibble()
         result$user_ctd_evidence <- tibble::tibble()
         result$scored_targets <- tibble::tibble()
-        result$exploratory <- FALSE
+        result$exploratory <- identical(
+          signature_mode,
+          "deg_only"
+        )
 
         result
       }
@@ -6910,7 +7090,22 @@ output$comparative_pathway_plot <- renderPlot({
   })
   output$signature_summary <- renderPrint({
     req(rv$signature)
+signature_mode <- attr(
+  rv$signature,
+  "signature_mode"
+) %||%
+  "Unknown"
+cat(
+  "Signature mode:",
+  signature_mode,
+  "\n"
+)
 
+if (identical(signature_mode, "DESeq2-only")) {
+  cat(
+    "Note: This signature was built without BMDExpress3 filtering.\n"
+  )
+}
     cat(
       "Signature genes:",
       nrow(rv$signature),
@@ -6974,7 +7169,10 @@ output$comparative_pathway_plot <- renderPlot({
       ggplot2::labs(
         x = "DESeq2 log2FoldChange",
         y = "-log10(DESeq2 p-value)",
-        title = "BMD-filtered DESeq2 signature"
+        title = paste(
+          attr(rv$signature, "signature_mode") %||% "DESeq2",
+          "signature"
+        )
       )
 
     plotly::ggplotly(
