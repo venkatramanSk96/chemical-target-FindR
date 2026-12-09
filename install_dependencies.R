@@ -184,6 +184,7 @@ cran_packages <- c(
   "remotes",
     "openxlsx",
     "jsonlite",
+    "httr",
     "testthat",
     "writexl",
     "ComplexUpset"
@@ -216,6 +217,11 @@ bioconductor_packages <- c(
 
 install_bioc_if_missing(bioconductor_packages)
 
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+BiocManager::install(c("AnnotationDbi", "org.Hs.eg.db"))
 # ============================================================
 # 3. drugfindR
 # ============================================================

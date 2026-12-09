@@ -85,6 +85,7 @@ make_similarity_heatmap <- function(
     return(
       ggplot2::ggplot() +
         ggplot2::theme_void() +
+        ggplot2::scale_x_discrete(labels = scales::label_wrap(35)) +
         ggplot2::ggtitle("No similarity matrix is available")
     )
   }
@@ -177,6 +178,10 @@ make_similarity_heatmap <- function(
   }
 
   p
+}
+
+connectivity_heatmap_width <- function(connectivity_matrix) {
+  max(1000L, 500L + 50L * ncol(connectivity_matrix))
 }
 
 make_connectivity_heatmap <- function(
@@ -281,19 +286,94 @@ make_connectivity_heatmap <- function(
       x = "Connectivity target / perturbagen",
       y = "Experimental chemical"
     ) +
+    ggplot2::scale_x_discrete(labels = scales::label_wrap(35)) +
     ggplot2::theme(
       axis.text.x = ggplot2::element_text(
         angle = 45,
         hjust = 1,
-        size = 8
-      )
+        size = 11
+      ),
+      axis.text.y = ggplot2::element_text(size = 11),
+      axis.title = ggplot2::element_text(size = 12)
     )
 }
 
-# Uses stable pathway IDs and one shared y-axis pathway order.
-# The facets are vertically stacked, but pathway labels are shared rather
-# than independently reordered per chemical. Empty spaces indicate that a
-# pathway was not retained for that chemical.
+wrap_comparative_group_labels <- function(labels) {
+  vapply(labels, function(label) {
+    label <- gsub("unspecified ontology|unspecified direction", "?", label)
+    label <- sub("Unknown source", "Unknown", label, fixed = TRUE)
+    label <- sub(" - reference unavailable", "\nNo reference", label, fixed = TRUE)
+    label <- sub(" \\(([0-9]+) terms\\)", "\n(\\1 terms)", label)
+    lines <- strsplit(label, "\n", fixed = TRUE)[[1]]
+    lines <- gsub("([^[:space:]]{16})(?=[^[:space:]])", "\\1\n",
+                  lines, perl = TRUE)
+    paste(vapply(lines, stringr::str_wrap, character(1), width = 16),
+          collapse = "\n")
+  }, character(1), USE.NAMES = FALSE)
+}
+
+pathway_plot_height <- function(data) {
+  if (is.null(data) || !nrow(data)) return(600L)
+  if ("comparison_group_id" %in% names(data)) {
+    terms <- unique(data[, c("comparison_group_id", "comparison_group_label",
+                              "pathway_key"), drop = FALSE])
+    groups <- split(terms, terms$comparison_group_id)
+    weights <- vapply(groups, function(group) nrow(group) + 0.6, numeric(1))
+    lines <- vapply(groups, function(group) {
+      length(strsplit(wrap_comparative_group_labels(group$comparison_group_label[[1]]),
+                      "\n", fixed = TRUE)[[1]])
+    }, integer(1))
+    unit_height <- max(32, (18 * lines + 12) / weights)
+    return(max(400L, ceiling(180 + sum(weights) * unit_height)))
+  }
+  panels <- pathway_group_panels(data)
+  max(600L, min(8000L, 180L + 32L * nrow(data) +
+                 28L * length(unique(panels))))
+}
+
+comparative_pathway_plot_width <- function(data) {
+  max(1100L, 700L + 240L * dplyr::n_distinct(data$chemical_key))
+}
+
+pathway_group_panels <- function(data) {
+  id <- as.character(data$pathway_id)
+  label <- if ("pathway_group_label" %in% names(data)) as.character(data$pathway_group_label) else rep(NA_character_, nrow(data))
+  status <- if ("pathway_group_status" %in% names(data)) as.character(data$pathway_group_status) else rep(NA_character_, nrow(data))
+  missing <- is.na(label) | !nzchar(label)
+  label[missing] <- paste("Distinct term", id[missing])
+  unavailable <- is.na(status) | status != "full reference"
+  label[unavailable] <- paste(label[unavailable], "- reference unavailable")
+  label
+}
+
+make_individual_pathway_plot <- function(pathway_object, pathway_table, top_n) {
+  plot <- enrichplot::dotplot(pathway_object, showCategory = top_n)
+  groups <- tibble::tibble(
+    chemical_key = "single",
+    pathway_id = as.character(pathway_table$id),
+    pathway_group_id = if ("pathway_group_id" %in% names(pathway_table)) pathway_table$pathway_group_id else NA_character_,
+    pathway_group_label = if ("pathway_group_label" %in% names(pathway_table)) pathway_table$pathway_group_label else NA_character_,
+    pathway_group_status = if ("pathway_group_status" %in% names(pathway_table)) pathway_table$pathway_group_status else NA_character_
+  )
+  idx <- match(as.character(plot$data$ID), groups$pathway_id)
+  plot$data$pathway_group_panel <- pathway_group_panels(groups)[idx]
+  plot$data$group_key <- groups$pathway_group_id[idx]
+  missing <- is.na(plot$data$group_key) | !nzchar(plot$data$group_key)
+  plot$data$group_key[missing] <- paste0("ungrouped:", plot$data$ID[missing])
+  order <- order(plot$data$group_key, plot$data$p.adjust, plot$data$ID,
+                 na.last = TRUE)
+  keys <- paste0(as.character(plot$data$Description), " [", plot$data$ID, "]")
+  plot$data$Description <- factor(keys, levels = rev(keys[order]))
+  label_map <- stats::setNames(keys, keys)
+  plot +
+    ggplot2::scale_y_discrete(labels = function(x) stringr::str_wrap(label_map[x], 48)) +
+    ggplot2::facet_grid(pathway_group_panel ~ ., scales = "free_y", space = "free_y",
+                        labeller = ggplot2::label_wrap_gen(32)) +
+    ggplot2::theme(strip.text.y = ggplot2::element_text(angle = 0)) +
+    ggplot2::ggtitle("Pathway enrichment") +
+    ggplot2::labs(caption = "Panels use full retained pathway groups before top-N selection; counts include hidden terms.")
+}
+
 make_pathway_facet_plot <- function(
   pathway_data,
   free_x = TRUE,
@@ -333,43 +413,26 @@ make_pathway_facet_plot <- function(
     )
   }
 
-  pathway_order <- pathway_data |>
-    dplyr::group_by(
-      pathway_id,
-      description
-    ) |>
-    dplyr::summarise(
-      maximum_significance = max(
-        neg_log10_significance,
-        na.rm = TRUE
-      ),
-      .groups = "drop"
-    ) |>
-    dplyr::arrange(
-      maximum_significance,
-      description,
-      pathway_id
-    ) |>
-    dplyr::mutate(
-      pathway_label = paste(
-        description,
-        pathway_id,
-        sep = "___"
-      )
-    )
-
-  plot_data <- pathway_data |>
-    dplyr::mutate(
-      pathway_label = paste(
-        description,
-        pathway_id,
-        sep = "___"
-      ),
-      pathway_label = factor(
-        pathway_label,
-        levels = pathway_order$pathway_label
-      )
-    )
+  plot_data <- pathway_data
+  if (!"chemical_key" %in% names(plot_data)) plot_data$chemical_key <- plot_data$chemical
+  if (!"pathway_key" %in% names(plot_data)) plot_data$pathway_key <- plot_data$pathway_id
+  chemical_names <- unique(plot_data[, c("chemical_key", "chemical")])
+  ambiguous_names <- chemical_names$chemical[duplicated(chemical_names$chemical) |
+                                               duplicated(chemical_names$chemical, fromLast = TRUE)]
+  plot_data$chemical_panel <- ifelse(plot_data$chemical %in% ambiguous_names,
+                                     paste0(plot_data$chemical, " [", plot_data$chemical_key, "]"),
+                                     plot_data$chemical)
+  if (!"comparison_group_id" %in% names(plot_data)) {
+    stop("Comparative pathway group assignments are missing.")
+  }
+  plot_data$group_panel <- plot_data$comparison_group_label
+  labels <- plot_data |>
+    dplyr::arrange(pathway_key, description) |>
+    dplyr::distinct(pathway_key, .keep_all = TRUE) |>
+    dplyr::mutate(label = paste0(description, " [", pathway_id, "]"))
+  order <- labels$pathway_key
+  plot_data$pathway_label <- factor(plot_data$pathway_key, levels = rev(order))
+  label_map <- stats::setNames(labels$label, labels$pathway_key)
 
   ggplot2::ggplot(
     plot_data,
@@ -384,26 +447,24 @@ make_pathway_facet_plot <- function(
       alpha = 0.85
     ) +
     ggplot2::facet_grid(
-      chemical ~ .,
-      scales = if (isTRUE(free_x)) "free_x" else "fixed",
-      space = "fixed"
+      group_panel ~ chemical_panel,
+      scales = "free_y",
+      space = "free_y",
+      labeller = ggplot2::labeller(group_panel = wrap_comparative_group_labels)
     ) +
-    ggplot2::scale_y_discrete(
-      labels = function(x) {
-        sub("___.*$", "", x)
-      },
-      drop = FALSE
-    ) +
+    ggplot2::scale_y_discrete(labels = function(x) stringr::str_wrap(label_map[x], 48)) +
+    ggplot2::scale_x_continuous(n.breaks = 3) +
     ggplot2::scale_color_gradient(
       low = "#74A9CF",
       high = "#045A8D"
     ) +
     ggplot2::theme_bw() +
     ggplot2::labs(
-      title = "Faceted pathway enrichment",
+      title = "Comparative pathway enrichment",
       subtitle = paste(
-        "Pathways are matched by stable pathway IDs.",
-        "A shared pathway order is used across chemicals."
+        "Top N distinct pathways ranked by best significance in any chemical; all chemicals' values shown.",
+        "Groups use all retained terms before top-N; counts include hidden terms.",
+        sep = "\n"
       ),
       x = "GeneRatio",
       y = "Pathway",
@@ -412,12 +473,14 @@ make_pathway_facet_plot <- function(
     ) +
     ggplot2::theme(
       strip.text.y = ggplot2::element_text(
-        angle = 0,
-        face = "bold"
+        face = "bold", angle = 0
       ),
       axis.text.y = ggplot2::element_text(
-        size = 8
+        size = 11
       ),
+      axis.text.x = ggplot2::element_text(size = 11),
+      axis.title = ggplot2::element_text(size = 12),
+      strip.text.x = ggplot2::element_text(size = 11, face = "bold"),
       panel.grid.major.y = ggplot2::element_line(
         color = "grey92",
         linewidth = 0.25

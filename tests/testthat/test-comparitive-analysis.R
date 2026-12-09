@@ -9,6 +9,7 @@ library(purrr)
 }
 
 source(file.path("R", "comparative_analysis.R"))
+source(file.path("R", "pathway_groups.R"))
 
 make_results <- function() {
   list(

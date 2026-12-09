@@ -1,6 +1,6 @@
 # BMDExpress3 + DESeq2 -> drugfindR -> clusterProfiler -> CTD Shiny App
-# Version: 0.6.0
-# Date: 2026-09-21
+# Version: 0.7.0
+# Date: 2026-10-20
 #
 # Workflow:
 #   DESeq2 results + BMDExpress3 gene-level results
@@ -30,17 +30,44 @@ suppressPackageStartupMessages({
   library(purrr)
   library(tibble)
 })
-source("R/progress_helpers.R")
-source("R/batch_runner.R")
-source("R/input_workbooks.R")
-source("R/comparative_analysis.R")
-source("R/comparative_plots.R")
+source("R/progress_helpers.R", local = TRUE)
+source("R/batch_runner.R", local = TRUE)
+source("R/input_workbooks.R", local = TRUE)
+source("R/comparative_analysis.R", local = TRUE)
+source("R/comparative_plots.R", local = TRUE)
+source("R/scoring_helpers.R", local = TRUE)
+source("R/pathway_groups.R", local = TRUE)
+source("R/chemical_identity.R", local = TRUE)
+source("R/project_persistence.R", local = TRUE)
+
+prepare_comparative_connectivity_matrix <- local({
+  matrix_builder <- connectivity_matrix
+  function(connectivity_long, top_n_common, similarity_cutoff, missing_as) {
+    result <- matrix_builder(
+      connectivity_long = connectivity_long,
+      min_shared_chemicals = 2,
+      similarity_cutoff = similarity_cutoff,
+      missing_as = missing_as
+    )
+    if (ncol(result) == 0) {
+      return(matrix_builder(
+        connectivity_long = connectivity_long,
+        top_n_global = 20,
+        similarity_cutoff = similarity_cutoff,
+        missing_as = missing_as
+      ))
+    }
+    strengths <- apply(result, 2, max, na.rm = TRUE)
+    columns <- order(-strengths, colnames(result))
+    result[, utils::head(columns, top_n_common), drop = FALSE]
+  }
+})
 
 # source("R/final_scoring.R")
 # source("R/reproducibility.R")
 # source("R/reporting.R")
 
-APP_VERSION <- "0.6.0"
+APP_VERSION <- "0.7.0"
 MAX_UPLOAD_SIZE_MB <- 200
 
 options(
@@ -346,7 +373,7 @@ count_pubmed_ids <- function(x) {
     stringr::str_count(value, "\\|") + 1
   )
 }
-
+source("R/gene_harmonization.R", local = TRUE)
 # ============================================================
 # DESeq2 parser
 # ============================================================
@@ -1260,22 +1287,44 @@ run_drugfindr_connectivity <- function(
 
   attempted <- character()
 
-  try_step <- function(expr, label) {
-    tryCatch(
-      eval(expr, envir = parent.frame()),
-      error = function(e) {
+  try_step <- function(expr, label, retries = 2L) {
+    env <- parent.frame()
+
+    for (attempt in seq_len(retries + 1L)) {
+      failure <- NULL
+
+      value <- tryCatch(
+        eval(expr, envir = env),
+        error = function(e) {
+          failure <<- e$message
+          NULL
+        }
+      )
+
+      if (is.null(failure)) {
+        return(value)
+      }
+
+      # Transient iLINCS server errors (HTTP 5xx) are retried with backoff.
+      transient <- grepl("Status 5[0-9]{2}", failure)
+
+      if (transient && attempt <= retries) {
         attempted <<- c(
           attempted,
           paste0(
-            label,
-            " failed: ",
-            e$message
+            label, " attempt ", attempt,
+            " failed (transient server error); retrying."
           )
         )
-
-        NULL
+        Sys.sleep(3 * attempt)
+        next
       }
-    )
+
+      attempted <<- c(attempted, paste0(label, " failed: ", failure))
+      return(NULL)
+    }
+
+    NULL
   }
 
   result <- NULL
@@ -1388,9 +1437,12 @@ run_drugfindr_connectivity <- function(
           "getConcordants(filtered_signature)"
         )
 
+        # Installed drugfindR accepts only a data frame; the list-based
+        # duplicate workaround is valid only for list-accepting versions.
         if (
           is.null(result) &&
-            isTRUE(try_single_query_workaround)
+            isTRUE(try_single_query_workaround) &&
+            !inherits(filtered_signature, c("data.frame", "DFrame"))
         ) {
           duplicated_signature <-
             duplicate_single_query_signature(
@@ -1454,14 +1506,14 @@ run_drugfindr_connectivity <- function(
   ) |>
     standardize_names()
 
-  out$connectivity_backend <- "drugfindR"
-  out$ilincs_library <- ilincs_library
+  out$connectivity_backend <- rep("drugfindR", nrow(out))
+  out$ilincs_library <- rep(ilincs_library, nrow(out))
 
   # Only positive similarity results are retained.
   out <- filter_positive_connectivity(out)
 
   if (nrow(out) == 0) {
-    stop(
+    warning(
       "Connectivity mapping completed, but no positive ",
       "connections with similarity > 0 were returned."
     )
@@ -1975,7 +2027,7 @@ enrich_result_to_table <- function(enr) {
     as.data.frame(enr) |>
       tibble::as_tibble() |>
       standardize_names(),
-    error = function(e) tibble::tibble()
+    error = function(e) stop("Unable to read pathway enrichment results: ", conditionMessage(e))
   )
 }
 
@@ -2059,6 +2111,8 @@ extract_pathway_targets <- function(pathway_tbl) {
       "id"
     )
   )
+  pathway_id_col <- find_first_col(df, c("id", "pathway_id", "term_id"))
+  pathway_namespace_col <- find_first_col(df, c("pathway_namespace", "database", "source"))
 
   gene_col <- find_first_col(
     df,
@@ -2106,14 +2160,28 @@ extract_pathway_targets <- function(pathway_tbl) {
         NA_character_
       },
 
+      pathway_id = if (!is.na(pathway_id_col)) {
+        as.character(.data[[pathway_id_col]])
+      } else {
+        pathway_name
+      },
+      pathway_namespace = if (!is.na(pathway_namespace_col)) {
+        as.character(.data[[pathway_namespace_col]])
+      } else {
+        NA_character_
+      },
+      pathway_group_id = if ("pathway_group_id" %in% names(df)) as.character(.data$pathway_group_id) else NA_character_,
+      pathway_group_status = if ("pathway_group_status" %in% names(df)) as.character(.data$pathway_group_status) else NA_character_,
+      pathway_group_reference = if ("pathway_group_reference" %in% names(df)) as.character(.data$pathway_group_reference) else NA_character_,
+
       pathway_fdr = if (!is.na(fdr_col)) {
-        parse_num_safe(.data[[fdr_col]])
+        parse_pathway_probability(.data[[fdr_col]])
       } else {
         NA_real_
       },
 
       pathway_pvalue = if (!is.na(p_col)) {
-        parse_num_safe(.data[[p_col]])
+        parse_pathway_probability(.data[[p_col]])
       } else {
         NA_real_
       },
@@ -2139,6 +2207,11 @@ extract_pathway_targets <- function(pathway_tbl) {
     dplyr::transmute(
       target,
       source = "clusterProfiler pathway",
+      pathway_id,
+      pathway_namespace,
+      pathway_group_id,
+      pathway_group_status,
+      pathway_group_reference,
       pathway_name,
       pathway_fdr,
       pathway_pvalue
@@ -2190,6 +2263,7 @@ extract_ctd_targets <- function(ctd_df) {
       "mesh"
     )
   )
+  cas_col <- find_first_col(df, c("cas", "casrn", "cas_rn", "cas_number"))
 
   interaction_col <- find_first_col(
     df,
@@ -2374,6 +2448,7 @@ extract_ctd_targets <- function(ctd_df) {
     ),
 
     chemical_id = chemical_id,
+    cas = if (!is.na(cas_col)) as.character(df[[cas_col]]) else NA_character_,
 
     interaction = interaction,
 
@@ -2464,8 +2539,16 @@ score_targets <- function(
   w_connectivity = 0.25,
   w_pathway = 0.25,
   w_ctd = 0.25,
-  w_transcriptomic = 0.25
+  w_transcriptomic = 0.25,
+  available = c(connectivity = TRUE, pathway = TRUE, ctd = TRUE, transcriptomic = TRUE)
 ) {
+  weights <- effective_scoring_weights(
+    c(connectivity = w_connectivity, pathway = w_pathway,
+      ctd = w_ctd, transcriptomic = w_transcriptomic), available
+  )
+  if (!available[["connectivity"]]) connectivity_targets <- tibble::tibble()
+  if (!available[["pathway"]]) pathway_targets <- tibble::tibble()
+  if (!available[["ctd"]]) ctd_targets <- tibble::tibble()
   signature_df <- signature_df |>
     dplyr::mutate(
       gene = normalize_gene_symbol(gene)
@@ -2526,112 +2609,8 @@ score_targets <- function(
     target = all_targets
   )
 
-  if (nrow(connectivity_targets) > 0) {
-    tmp <- connectivity_targets
-
-    if (!"connectivity_score" %in% names(tmp)) {
-      tmp$connectivity_score <- NA_real_
-    }
-
-    if (!"connectivity_fdr" %in% names(tmp)) {
-      tmp$connectivity_fdr <- NA_real_
-    }
-
-    if (!"perturbagen" %in% names(tmp)) {
-      tmp$perturbagen <- NA_character_
-    }
-
-    conn_score <- tmp |>
-      dplyr::mutate(
-        connectivity_strength = abs(
-          as.numeric(connectivity_score)
-        ),
-
-        connectivity_strength = ifelse(
-          is.na(connectivity_strength),
-          0,
-          connectivity_strength
-        ),
-
-        connectivity_sig = ifelse(
-          !is.na(connectivity_fdr),
-          safe_neglog10(connectivity_fdr),
-          1
-        ),
-
-        raw_connectivity_component = connectivity_strength *
-          connectivity_sig
-      ) |>
-      dplyr::group_by(target) |>
-      dplyr::summarise(
-        n_connectivity_hits = dplyr::n(),
-
-        best_abs_connectivity = max(
-          connectivity_strength,
-          na.rm = TRUE
-        ),
-
-        raw_connectivity_component = max(
-          raw_connectivity_component,
-          na.rm = TRUE
-        ),
-
-        connectivity_perturbagens = paste(
-          unique(stats::na.omit(perturbagen)),
-          collapse = "; "
-        ),
-
-        .groups = "drop"
-      )
-  } else {
-    conn_score <- tibble::tibble(
-      target = character(),
-      n_connectivity_hits = integer(),
-      best_abs_connectivity = numeric(),
-      raw_connectivity_component = numeric(),
-      connectivity_perturbagens = character()
-    )
-  }
-
-  if (nrow(pathway_targets) > 0) {
-    tmp <- pathway_targets
-
-    pathway_score <- tmp |>
-      dplyr::mutate(
-        pathway_sig = dplyr::case_when(
-          !is.na(pathway_fdr) ~
-            safe_neglog10(pathway_fdr),
-
-          !is.na(pathway_pvalue) ~
-            safe_neglog10(pathway_pvalue),
-
-          TRUE ~ 1
-        )
-      ) |>
-      dplyr::group_by(target) |>
-      dplyr::summarise(
-        n_enriched_pathways = dplyr::n_distinct(pathway_name),
-
-        raw_pathway_component = max(
-          pathway_sig,
-          na.rm = TRUE
-        ),
-
-        pathways = paste(
-          unique(stats::na.omit(pathway_name)),
-          collapse = "; "
-        ),
-
-        .groups = "drop"
-      )
-  } else {
-    pathway_score <- tibble::tibble(
-      target = character(),
-      n_enriched_pathways = integer(),
-      raw_pathway_component = numeric(),
-      pathways = character()
-    )
-  }
+  conn_score <- summarize_connectivity_evidence(connectivity_targets)
+  pathway_score <- summarize_pathway_evidence(pathway_targets)
 
   if (nrow(ctd_targets) > 0) {
     tmp <- ctd_targets
@@ -2651,6 +2630,7 @@ score_targets <- function(
     if (!"curated_flag" %in% names(tmp)) {
       tmp$curated_flag <- TRUE
     }
+    if (!"match_provenance" %in% names(tmp)) tmp$match_provenance <- NA_character_
 
     ctd_score <- tmp |>
       dplyr::mutate(
@@ -2690,6 +2670,7 @@ score_targets <- function(
           unique(stats::na.omit(chemical)),
           collapse = "; "
         ),
+        ctd_match_provenance = paste(unique(stats::na.omit(match_provenance)), collapse = "; "),
 
         .groups = "drop"
       )
@@ -2700,7 +2681,8 @@ score_targets <- function(
       n_ctd_chemicals = integer(),
       ctd_reference_count = numeric(),
       raw_ctd_component = numeric(),
-      ctd_chemicals = character()
+      ctd_chemicals = character(),
+      ctd_match_provenance = character()
     )
   }
 
@@ -2718,7 +2700,6 @@ score_targets <- function(
       } else {
         min(BMD, na.rm = TRUE)
       },
-      ,
 
       logFC = logFC[
         which.max(abs(logFC))
@@ -2776,23 +2757,39 @@ score_targets <- function(
         0
       ),
 
-      connectivity_component = norm01(raw_connectivity_component),
+      n_connectivity_hits = tidyr::replace_na(n_connectivity_hits, 0L),
+      n_enriched_pathways = tidyr::replace_na(n_enriched_pathways, 0L),
+      n_unscored_pathways = tidyr::replace_na(n_unscored_pathways, 0L),
+      n_pathway_groups = tidyr::replace_na(n_pathway_groups, 0L),
+      legacy_raw_pathway_component = tidyr::replace_na(legacy_raw_pathway_component, 0),
+      n_ctd_records = tidyr::replace_na(n_ctd_records, 0L),
+      n_ctd_chemicals = tidyr::replace_na(n_ctd_chemicals, 0L),
+      ctd_reference_count = tidyr::replace_na(ctd_reference_count, 0),
+      connectivity_component = log_scale_component(raw_connectivity_component),
 
-      pathway_component = norm01(raw_pathway_component),
+      pathway_component = log_scale_component(raw_pathway_component),
 
-      ctd_component = norm01(raw_ctd_component),
+      ctd_component = log_scale_component(raw_ctd_component),
 
       transcriptomic_component = norm01(
         raw_transcriptomic_component
       ),
 
-      final_score = w_connectivity *
+      effective_weight_connectivity = unname(weights["connectivity"]),
+      effective_weight_pathway = unname(weights["pathway"]),
+      effective_weight_ctd = unname(weights["ctd"]),
+      effective_weight_transcriptomic = unname(weights["transcriptomic"]),
+      available_connectivity = unname(available["connectivity"]),
+      available_pathway = unname(available["pathway"]),
+      available_ctd = unname(available["ctd"]),
+      available_transcriptomic = unname(available["transcriptomic"]),
+      final_score = effective_weight_connectivity *
         connectivity_component +
-        w_pathway *
+        effective_weight_pathway *
           pathway_component +
-        w_ctd *
+        effective_weight_ctd *
           ctd_component +
-        w_transcriptomic *
+        effective_weight_transcriptomic *
           transcriptomic_component
     ) |>
     dplyr::arrange(
@@ -3056,6 +3053,49 @@ ui <- dashboardPage(
       tabItem(
         tabName = "upload",
 
+        fluidRow(box(
+          width = 12, title = "Analysis project", status = "primary", solidHeader = TRUE,
+          downloadButton("save_project", "Save project"),
+          fileInput("project_file", "Project file", accept = c(".gz", ".json")),
+          actionButton("load_project", "Load project..."),
+          div(id = "project_operation_status", role = "status", `aria-live` = "polite",
+              "No project operation running."),
+          div(id = "project_operation_progress", class = "progress", style = "display:none;",
+              div(class = "progress-bar progress-bar-striped active", role = "progressbar",
+                  `aria-label` = "Project operation in progress", style = "width:100%;")),
+          tags$script(HTML("
+            $(function() {
+              let projectBusy = false;
+              function projectStatus(message, busy) {
+                projectBusy = busy;
+                $('#project_operation_status').text(message);
+                $('#project_operation_progress').toggle(busy);
+                $('#save_project, #load_project').attr('aria-disabled', busy ? 'true' : 'false');
+                $('#project_file').prop('disabled', busy);
+              }
+              Shiny.addCustomMessageHandler('projectOperation', function(x) {
+                projectStatus(x.message, x.busy);
+              });
+              document.addEventListener('click', function(e) {
+                const button = e.target.closest('#save_project, #load_project, #confirm_project_load');
+                if (!button) return;
+                if (projectBusy) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+                if (button.id === 'save_project')
+                  projectStatus('Save: waiting for the server to prepare the file...', true);
+                if (button.id === 'confirm_project_load')
+                  projectStatus('Load: waiting for the server...', true);
+              }, true);
+              $(document).on('shiny:disconnected', function() {
+                if (projectBusy) projectStatus('Project operation interrupted: connection lost. Check your analysis before retrying.', false);
+              });
+            });
+          ")),
+          helpText("Local data-only gzip-compressed JSON (.json.gz) includes parsed inputs, settings and results, not temporary upload files.",
+                   "The status shows preparation stages; the browser controls the download after the file is prepared.",
+                   "Large projects can take time; other actions wait while the server is busy.",
+                   "Save your current project before replacing it. Active jobs must finish first.")
+        )),
+
         fluidRow(
           box(
             width = 12,
@@ -3213,6 +3253,61 @@ ui <- dashboardPage(
         fluidRow(
           box(
             width = 12,
+            title = "Gene ID harmonization",
+            status = "warning",
+            solidHeader = TRUE,
+
+            helpText(
+              "Human data only. Convert your gene IDs to HGNC symbols ",
+              "before building signatures. Original IDs are retained."
+            ),
+
+            fluidRow(
+              column(
+                6,
+                selectInput(
+                  "deg_id_type",
+                  "DESeq2 gene identifier",
+                  choices = c(
+                    "Ensembl gene ID (ENSG)" = "ensembl",
+                    "Entrez Gene ID" = "entrez",
+                    "HGNC gene symbol" = "symbol",
+                    "Gene alias / previous symbol" = "alias"
+                  ),
+                  selected = "ensembl"
+                )
+              ),
+              column(
+                6,
+                selectInput(
+                  "bmd_id_type",
+                  "BMDExpress3 gene identifier",
+                  choices = c(
+                    "Ensembl gene ID (ENSG)" = "ensembl",
+                    "Entrez Gene ID" = "entrez",
+                    "HGNC gene symbol" = "symbol",
+                    "Gene alias / previous symbol" = "alias"
+                  ),
+                  selected = "ensembl"
+                )
+              )
+            ),
+
+            actionButton(
+              "harmonize_gene_ids",
+              "Harmonize gene IDs",
+              class = "btn-warning"
+            ),
+            br(),
+            br(),
+            verbatimTextOutput("mapping_status"),
+            DTOutput("mapping_report"),
+            downloadButton("download_mapping_report", "Download mapping report")
+          )
+        ),
+        fluidRow(
+          box(
+            width = 12,
             title = "Workflow status",
             status = "primary",
             solidHeader = TRUE,
@@ -3321,7 +3416,7 @@ ui <- dashboardPage(
                 step = 0.01
               )
             ),
-            
+
             numericInput(
               "min_abs_logfc",
               "Minimum absolute DESeq2 log2FC",
@@ -3701,9 +3796,9 @@ ui <- dashboardPage(
               "pathway_status"
             ),
 
-            plotOutput(
-              "pathway_dotplot",
-              height = "600px"
+            div(
+              style = "max-height: 900px; overflow-y: auto;",
+              uiOutput("pathway_dotplot_container")
             )
           )
         ),
@@ -3748,7 +3843,12 @@ ui <- dashboardPage(
               "Target extraction uses available connectivity, pathway, and CTD/reference ",
               "evidence. CTD is optional. When CTD is absent, target extraction and ",
               "scoring remain available but results are labelled exploratory."
-            )
+            ),
+            helpText(
+              "Optional: resolve selected experimental chemical names and matching CTD aliases with PubChem. ",
+              "This sends chemical names and candidate identifiers to the external PubChem service."
+            ),
+            actionButton("lookup_pubchem", "Look up selected chemicals in PubChem")
           ),
 
           box(
@@ -3841,7 +3941,8 @@ ui <- dashboardPage(
             helpText(
               "CTD evidence is optional. If no CTD evidence is available, target ",
               "scoring remains available using transcriptomic, pathway, and/or ",
-              "connectivity evidence."
+              "connectivity evidence. Weights are redistributed only across available ",
+              "sources, and scores are relative within each chemical, not probabilities."
             ),
 
             actionButton(
@@ -4033,20 +4134,26 @@ ui <- dashboardPage(
             title = "Common targets",
             status = "info",
             solidHeader = TRUE,
-
-            DTOutput("common_targets_table")
+            DTOutput("common_targets_table"),
+            br(),
+            downloadButton(
+              "download_common_targets",
+              "Download common targets"
+            )
           ),
-
           box(
             width = 6,
             title = "Chemical-specific targets",
             status = "info",
             solidHeader = TRUE,
-
-            DTOutput("specific_targets_table")
+            DTOutput("specific_targets_table"),
+            br(),
+            downloadButton(
+              "download_specific_targets",
+              "Download chemical-specific targets"
+            )
           )
         ),
-
         fluidRow(
           box(
             width = 12,
@@ -4065,7 +4172,7 @@ ui <- dashboardPage(
                     "Transcriptomic component" = "transcriptomic_component",
                     "Pathway component" = "pathway_component",
                     "Connectivity component" = "connectivity_component",
-                    "CTD component" = "ctd_component"
+                    "CTD / reference evidence component" = "reference_component"
                   ),
                   selected = "final_score"
                 )
@@ -4114,7 +4221,13 @@ ui <- dashboardPage(
               "Print similarity values in cells",
               value = TRUE
             ),
-
+            actionButton(
+              "replot_moa_similarity",
+              "Replot cosine similarity",
+              class = "btn-primary"
+            ),
+            br(),
+            br(),
             plotlyOutput(
               "moa_similarity_plot",
               height = "550px"
@@ -4140,32 +4253,13 @@ ui <- dashboardPage(
 
             fluidRow(
               column(
-                width = 2,
+                width = 4,
                 numericInput(
-                  "connectivity_top_n_global",
-                  "Top N globally",
-                  value = 30,
-                  min = 1
-                )
-              ),
-
-              column(
-                width = 2,
-                numericInput(
-                  "connectivity_top_n_per_chemical",
-                  "Top N per chemical",
+                  "connectivity_top_n_common",
+                  "Number of common perturbagens to plot",
                   value = 20,
-                  min = 1
-                )
-              ),
-
-              column(
-                width = 2,
-                numericInput(
-                  "connectivity_shared_min",
-                  "Shared by at least N chemicals",
-                  value = 1,
-                  min = 1
+                  min = 1,
+                  step = 1
                 )
               ),
 
@@ -4224,9 +4318,9 @@ ui <- dashboardPage(
 
             br(),
 
-            plotOutput(
-              "comparative_connectivity_heatmap",
-              height = "650px"
+            div(
+              style = "overflow-x: auto;",
+              uiOutput("comparative_connectivity_heatmap_container")
             ),
 
             br(),
@@ -4255,7 +4349,7 @@ ui <- dashboardPage(
                 width = 3,
                 numericInput(
                   "comparative_pathway_top_n",
-                  "Top N pathways per chemical",
+                  "Top N pathways (rows, across chemicals)",
                   value = 15,
                   min = 1
                 )
@@ -4289,19 +4383,7 @@ ui <- dashboardPage(
                 )
               ),
 
-              column(
-                width = 3,
-                radioButtons(
-                  "comparative_pathway_scale",
-                  "GeneRatio x-axis scales",
-                  choices = c(
-                    "Free by chemical" = "free",
-                    "Fixed across chemicals" = "fixed"
-                  ),
-                  selected = "free",
-                  inline = TRUE
-                )
-              )
+              column(width = 3, helpText("GeneRatio uses a common scale across chemicals."))
             ),
 
             actionButton(
@@ -4311,18 +4393,21 @@ ui <- dashboardPage(
             ),
 
             helpText(
-              "After changing pathway settings, click Replot faceted pathways. ",
-              "Chemicals are displayed side-by-side. Pathways are aligned using stable ",
-              "pathway IDs, so the same pathway appears on the same horizontal row ",
-              "across chemical panels. Blank positions indicate a pathway was not ",
-              "retained for that chemical."
+              "Top-N and selection settings update the plot and downloads immediately. ",
+              "At most N distinct pathway rows are shown in total, ranked by each term's best ",
+              "significance in any chemical (ties: more chemicals, then term ID). Every ",
+              "chemical's qualifying value for a selected term is shown; blank cells mean ",
+              "the term was not retained for that chemical. ",
+              "Columns are chemicals and rows are groups recomputed from all retained ",
+              "terms across the comparison before top-N filtering. Missing reference ",
+              "memberships remain distinct and are labeled explicitly."
             ),
 
             br(),
 
-            plotOutput(
-              "comparative_pathway_plot",
-              height = "750px"
+            div(
+              style = "max-height: 900px; overflow: auto;",
+              uiOutput("comparative_pathway_plot_container")
             ),
 
             br(),
@@ -4479,12 +4564,12 @@ ui <- dashboardPage(
               "mapping and target prioritization."
             ),
             p(
-  tags$strong("DESeq2-only mode: "),
-  "When BMDExpress3 input is unavailable, the app can build a signature ",
-  "using DESeq2 adjusted p-value/FDR and absolute log2 fold change. ",
-  "Results from this mode are not BMD-supported and should be interpreted ",
-  "as transcriptomic evidence without dose-response filtering."
-),
+              tags$strong("DESeq2-only mode: "),
+              "When BMDExpress3 input is unavailable, the app can build a signature ",
+              "using DESeq2 adjusted p-value/FDR and absolute log2 fold change. ",
+              "Results from this mode are not BMD-supported and should be interpreted ",
+              "as transcriptomic evidence without dose-response filtering."
+            ),
             tags$ul(
               tags$li(
                 "Required gene column examples: gene, gene_symbol, symbol"
@@ -4538,6 +4623,12 @@ ui <- dashboardPage(
                 "Upload status shows whether each file loaded and lists detected columns."
               ),
               tags$li(
+                "Save project on Upload downloads local data-only gzip-compressed JSON (.json.gz; older .json projects still load) containing parsed inputs, harmonization, settings and results. The project section shows preparation, verification and loading stages; the browser controls the download once the file is prepared. Large projects can take time while other actions wait. Confirm replacement before loading; save your current project first. Active jobs must finish, and interrupted stages must be rerun. Original workbooks and temporary upload paths are not needed after loading. Dependency-version differences are reported."
+              ),
+              tags$li(
+                "Comparative Top N applies immediately as a global limit on distinct pathway rows across all chemicals and groups. Terms are ranked by their best significance in any chemical, and every chemical's qualifying value for each selected term is shown."
+              ),
+              tags$li(
                 "The Signature tab summarizes BMD-filtered DESeq2 genes. The volcano-style plot places log2 fold change on the x-axis and DESeq2 significance on the y-axis."
               ),
               tags$li(
@@ -4545,6 +4636,15 @@ ui <- dashboardPage(
               ),
               tags$li(
                 "The Pathways tab lists enriched pathways. Smaller adjusted p-values or q-values indicate stronger enrichment evidence, subject to the selected database and gene universe."
+              ),
+              tags$li(
+                "Related GO terms are grouped using Jaccard overlap of full human GOALL reference gene sets (threshold 0.25, complete linkage), not just observed genes. Individual plots use groups formed per chemical. Comparative plot rows are regrouped from the union of retained terms across chemicals before top-N filtering, with chemicals as columns; this display grouping does not change scoring. Singleton terms remain singletons. Other databases and terms without reference membership remain explicitly ungrouped."
+              ),
+              tags$li(
+                "For each gene, the pathway raw score is the sum across supported groups of the mean -log10(FDR) of that gene's supported pathways in each group (raw p-value if FDR is absent). For example, pathway scores 2, 4 and 6 in one group contribute 4; a separate group scoring 3 brings the total to 7. Missing significance is excluded. More related terms do not automatically add more score, but adding a weaker term can lower a group mean."
+              ),
+              tags$li(
+                "Groups reflect annotation overlap, not biological equivalence or activation direction. Nested GO terms and annotation coverage affect grouping; disjoint but related pathways may remain separate. Scores are relative to the selected pathways and chemical, not probabilities."
               ),
               tags$li(
                 "The Targets tab shows target evidence assembled from connectivity compounds, enriched pathways, and CTD chemical-gene records."
@@ -4598,7 +4698,10 @@ server <- function(input, output, session) {
     # Phase 1 multi-input storage.
     deg_input = NULL,
     bmd_input = NULL,
+    harmonized_inputs = NULL,
+    gene_mapping_report = tibble::tibble(),
     ctd_input = NULL,
+    identity_matches = list(),
     chemical_manifest = tibble::tibble(
       chemical_key = character(),
       deseq2_sheet_name = character(),
@@ -4642,6 +4745,95 @@ server <- function(input, output, session) {
     pathway_log = "",
     target_log = ""
   )
+  rv$project_revision <- 0L
+  rv$project_settings <- NULL
+  project_busy <- FALSE
+  project_status <- function(message, busy) {
+    session$sendCustomMessage("projectOperation", list(message = message, busy = busy))
+  }
+  output$save_project <- downloadHandler(
+    filename = function() "chemical-target-FindR-project.json.gz",
+    content = function(file) {
+      tryCatch({
+        if (project_busy) stop("Another project operation is already running.")
+        if (isTRUE(rv$batch_active) || isTRUE(rv$comparative_active)) stop("Finish active analysis before saving.")
+        project_busy <<- TRUE
+        on.exit({ project_busy <<- FALSE }, add = TRUE)
+        project_status("Save: collecting analysis data", TRUE)
+        state <- lapply(PROJECT_STATE_FIELDS, function(name) rv[[name]])
+        names(state) <- PROJECT_STATE_FIELDS
+        write_analysis_project(state, project_settings(reactiveValuesToList(input)), file, APP_VERSION,
+                               progress = function(stage) project_status(paste("Save:", stage), TRUE))
+        project_status("Save: file prepared and verified; your browser controls the download.", FALSE)
+      }, error = function(e) {
+        project_status(paste("Save failed:", conditionMessage(e)), FALSE)
+        showNotification(paste("Project save failed:", conditionMessage(e)), type = "error", duration = 15)
+        stop(e)
+      })
+    }
+  )
+  project_to_load <- reactiveVal(NULL)
+  observeEvent(input$load_project, {
+    if (project_busy) {
+      showNotification("Another project operation is already running.", type = "error", duration = 15)
+    } else if (isTRUE(rv$batch_active) || isTRUE(rv$comparative_active)) {
+      showNotification("Finish active analysis before loading.", type = "error", duration = 15)
+    } else if (is.null(input$project_file) || nrow(input$project_file) != 1L) {
+      showNotification("Choose a project file before loading.", type = "error", duration = 15)
+    } else {
+      project_to_load(input$project_file)
+      showModal(modalDialog(
+        title = "Replace current analysis?",
+        "Loading this project replaces your current analysis. Save it first if you need to keep it.",
+        footer = tagList(modalButton("Cancel"),
+                         actionButton("confirm_project_load", "Replace and load")),
+        easyClose = TRUE
+      ))
+    }
+  })
+  observeEvent(input$confirm_project_load, {
+    selected <- project_to_load()
+    project_to_load(NULL)
+    removeModal()
+    tryCatch({
+      if (project_busy) stop("Another project operation is already running.")
+      if (isTRUE(rv$batch_active) || isTRUE(rv$comparative_active)) stop("Finish active analysis before loading.")
+      if (is.null(selected) || is.null(input$project_file) ||
+          !identical(selected$datapath, input$project_file$datapath)) {
+        stop("The selected file changed. Choose it again and confirm replacement.")
+      }
+      project_busy <<- TRUE
+      on.exit({ project_busy <<- FALSE }, add = TRUE)
+      project <- read_analysis_project(selected$datapath,
+                                       progress = function(stage) project_status(paste("Load:", stage), TRUE))
+      validate_workbook_alignment(project$state$deg_input, project$state$bmd_input,
+                                  project$state$ctd_input)
+      project_status("Load: restoring analysis and settings", TRUE)
+      for (name in names(project$state)) rv[[name]] <- project$state[[name]]
+      rv$project_settings <- project$settings
+      rv$batch_active <- FALSE
+      rv$comparative_active <- FALSE
+      rv$cancel_after_current_stage <- FALSE
+      clear_downstream_results()
+      refresh_chemical_alignment()
+      for (name in setdiff(names(project$settings), "single_chemical_name")) {
+        session$sendInputMessage(name, list(value = project$settings[[name]]))
+      }
+      rv$project_revision <- rv$project_revision + 1L
+      mismatch <- names(project$packages)[vapply(names(project$packages), function(p) {
+        !requireNamespace(p, quietly = TRUE) ||
+          as.character(utils::packageVersion(p)) != project$packages[[p]]
+      }, logical(1))]
+      if (!identical(project$app_version, APP_VERSION)) mismatch <- c(mismatch, "app version")
+      project_status("Load: project restored. Interrupted stages must be rerun.", FALSE)
+      showNotification(paste("Project loaded. Interrupted stages must be rerun.",
+                             if (length(mismatch)) paste("Dependency versions differ:", paste(mismatch, collapse = ", ")) else ""),
+                       type = if (length(mismatch)) "warning" else "message", duration = 15)
+    }, error = function(e) {
+      project_status(paste("Load failed:", conditionMessage(e)), FALSE)
+      showNotification(paste("Project load failed:", conditionMessage(e)), type = "error", duration = 15)
+    })
+  })
   
   # ----------------------------------------------------------
   # Uploads and Phase 1 chemical/workbook alignment
@@ -4707,6 +4899,8 @@ server <- function(input, output, session) {
       source_type = "DESeq2",
       chemical_name = input$single_chemical_name
     )
+    rv$harmonized_inputs <- NULL
+    rv$gene_mapping_report <- tibble::tibble()
 
     refresh_chemical_alignment()
   }
@@ -4720,13 +4914,25 @@ server <- function(input, output, session) {
       source_type = "BMDExpress3",
       chemical_name = input$single_chemical_name
     )
-
+rv$harmonized_inputs <- NULL
+rv$gene_mapping_report <- tibble::tibble()
     refresh_chemical_alignment()
+  }
+
+  invalidate_ctd_results <- function() {
+    rv$identity_matches <- list()
+    for (key in names(rv$chemical_results)) {
+      result <- rv$chemical_results[[key]]
+      result$extraction_ready <- FALSE
+      result$scored_targets <- tibble::tibble()
+      rv$chemical_results[[key]] <- result
+    }
+    rv$scored_targets <- NULL
   }
 
   load_ctd_input <- function() {
     req(input$ctd_file)
-
+    invalidate_ctd_results()
     rv$ctd_input <- read_tabular_upload(
       path = input$ctd_file$datapath,
       filename = input$ctd_file$name,
@@ -4789,7 +4995,191 @@ server <- function(input, output, session) {
       }
     )
   })
+observeEvent(input$harmonize_gene_ids, {
+  tryCatch(
+    {
+      if (is.null(rv$deg_input)) {
+        stop("Upload DESeq2 results first.")
+      }
 
+      shiny::withProgress(
+        message = "Harmonizing gene IDs",
+        detail = "Preparing uploaded identifiers...",
+        value = 0,
+        {
+          collect_input_ids <- function(upload, source, id_type) {
+            if (is.null(upload)) {
+              return(character())
+            }
+
+            unlist(
+              lapply(upload$tables, function(table) {
+                table <- standardize_names(table)
+                col <- gene_id_column(table, source, id_type)
+                clean_gene_id(table[[col]], id_type)
+              }),
+              use.names = FALSE
+            )
+          }
+
+          deg_ids <- collect_input_ids(
+            rv$deg_input,
+            "DESeq2",
+            input$deg_id_type
+          )
+
+          bmd_ids <- collect_input_ids(
+            rv$bmd_input,
+            "BMDExpress3",
+            input$bmd_id_type
+          )
+
+          shiny::setProgress(
+            value = 0.15,
+            detail = "Looking up gene mappings..."
+          )
+
+          ids_by_type <- list()
+          ids_by_type[[input$deg_id_type]] <- deg_ids
+          ids_by_type[[input$bmd_id_type]] <- unique(c(
+            ids_by_type[[input$bmd_id_type]],
+            bmd_ids
+          ))
+
+          mappings <- list()
+          mapping_types <- names(ids_by_type)
+
+          for (i in seq_along(mapping_types)) {
+            id_type <- mapping_types[[i]]
+
+            shiny::setProgress(
+              value = 0.15 + 0.40 * (i - 1) / length(mapping_types),
+              detail = paste("Mapping", id_type, "identifiers...")
+            )
+
+            mappings[[id_type]] <- tryCatch(
+              make_gene_mapping(ids_by_type[[id_type]], id_type),
+              error = function(e) {
+                stop(
+                  "Failed while mapping ID type '",
+                  id_type,
+                  "': ",
+                  conditionMessage(e),
+                  call. = FALSE
+                )
+              }
+            )
+          }
+
+          shiny::setProgress(
+            value = 0.55,
+            detail = "Harmonizing DESeq2 tables..."
+          )
+
+          deg_result <- harmonize_source_tables(
+            rv$deg_input,
+            "DESeq2",
+            input$deg_id_type,
+            mappings[[input$deg_id_type]]
+          )
+
+          shiny::setProgress(
+            value = 0.75,
+            detail = "Harmonizing BMDExpress3 tables..."
+          )
+
+          bmd_result <- harmonize_source_tables(
+            rv$bmd_input,
+            "BMDExpress3",
+            input$bmd_id_type,
+            mappings[[input$bmd_id_type]]
+          )
+
+          shiny::setProgress(
+            value = 0.90,
+            detail = "Saving harmonized tables and mapping report..."
+          )
+
+          # Assign only after both sources have succeeded.
+          rv$harmonized_inputs <- list(
+            deg = deg_result$tables,
+            bmd = bmd_result$tables
+          )
+
+          rv$gene_mapping_report <- dplyr::bind_rows(
+            deg_result$report,
+            bmd_result$report
+          )
+
+          # Existing results were built from the previous identifiers.
+          rv$chemical_results <- list()
+          rv$comparative_results <- list()
+          clear_downstream_results()
+
+          shiny::setProgress(
+            value = 1,
+            detail = "Gene ID harmonization complete."
+          )
+        }
+      )
+
+      showNotification(
+        "Gene IDs harmonized. Review the mapping report before building signatures.",
+        type = "message"
+      )
+    },
+    error = function(e) {
+      rv$harmonized_inputs <- NULL
+
+      cat("\n========== GENE HARMONIZATION ERROR ==========\n")
+      print(e)
+      cat("==============================================\n")
+
+      showNotification(
+        paste("Gene harmonization failed:", conditionMessage(e)),
+        type = "error",
+        duration = 20
+      )
+    }
+  )
+})
+
+output$mapping_status <- renderPrint({
+  report <- rv$gene_mapping_report
+
+  if (nrow(report) == 0) {
+    cat("Upload files, then click Harmonize gene IDs.")
+    return()
+  }
+
+  print(
+    report |>
+      dplyr::count(
+        source,
+        chemical_key,
+        mapping_status,
+        name = "rows"
+      )
+  )
+})
+
+output$mapping_report <- renderDT({
+  req(nrow(rv$gene_mapping_report) > 0)
+
+  DT::datatable(
+    rv$gene_mapping_report,
+    rownames = FALSE,
+    filter = "top",
+    options = list(pageLength = 15, scrollX = TRUE)
+  )
+})
+
+output$download_mapping_report <- downloadHandler(
+  filename = function() "gene_mapping_report.csv",
+  content = function(file) {
+    readr::write_csv(rv$gene_mapping_report, file)
+  }
+)
   observeEvent(input$ctd_file, {
     tryCatch(
       {
@@ -4802,6 +5192,7 @@ server <- function(input, output, session) {
       },
       error = function(e) {
         rv$ctd_input <- NULL
+        rv$identity_matches <- list()
         rv$ctd <- NULL
         rv$ctd_records <- NULL
 
@@ -4844,7 +5235,11 @@ server <- function(input, output, session) {
       if (is_delimited_upload(input$ctd_file)) {
         tryCatch(
           load_ctd_input(),
-          error = function(e) NULL
+          error = function(e) {
+            rv$ctd_input <- NULL
+            showNotification(paste("CTD upload error:", conditionMessage(e)),
+                             type = "error", duration = 12)
+          }
         )
       }
 
@@ -5226,13 +5621,8 @@ if (is.null(result$user_ctd_evidence)) {
     rv$connectivity_compounds <- result$connectivity_compounds
     rv$conn_targets <- result$connectivity_targets
     rv$pathway_targets <- result$pathway_targets
-    # Global/reference evidence can still be retained internally for scoring.
-rv$ctd_records <- result$reference_evidence
-
-# The legacy Target-tab CTD table should display only records for the
-# user-selected experimental chemical.
-rv$ctd_targets <- result$user_ctd_evidence %||%
-  tibble::tibble()
+    rv$ctd_records <- result$reference_evidence
+    rv$ctd_targets <- result$user_ctd_evidence %||% tibble::tibble()
     rv$scored_targets <- result$scored_targets
 
     rv$connectivity_log <- paste(
@@ -5275,7 +5665,6 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
       nrow(result$connectivity_targets),
       "\nPathway targets:",
       nrow(result$pathway_targets),
-      "\nMatched CTD chemical-gene evidence rows:",
       "\nUser chemical CTD evidence rows:",
       nrow(
         result$user_ctd_evidence %||%
@@ -5285,20 +5674,28 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
       nrow(
         result$reference_evidence %||%
           tibble::tibble()
-      )
+      ),
+      "\nWarnings:",
+      if (length(result$warnings)) paste(unique(result$warnings), collapse = " | ") else "none"
     )
 
     invisible(NULL)
   }
 
   get_chemical_inputs <- function(chemical_key) {
+    if (is.null(rv$harmonized_inputs)) {
+      stop(
+        "Harmonize gene IDs on the Upload tab before running analysis."
+      )
+    }
+
     chemical_names <- chemical_name_lookup()
 
     list(
       chemical_key = chemical_key,
       chemical_name = chemical_names[[chemical_key]],
-      deg = rv$deg_input$tables[[chemical_key]],
-      bmd = rv$bmd_input$tables[[chemical_key]],
+      deg = rv$harmonized_inputs$deg[[chemical_key]],
+      bmd = rv$harmonized_inputs$bmd[[chemical_key]],
       ctd = if (
         !is.null(rv$ctd_input) &&
           chemical_key %in% names(rv$ctd_input$tables)
@@ -5428,6 +5825,13 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
           failed_count <- failed_count + 1L
 
           result$errors[[stage]] <- stage_result$message
+          if (stage %in% c("signature_construction", "connectivity_mapping", "pathway_enrichment", "target_extraction")) {
+            result$extraction_ready <- FALSE
+            result$scored_targets <- tibble::tibble()
+          }
+          if (identical(stage, "target_scoring")) result$scored_targets <- tibble::tibble()
+          if (identical(stage, "connectivity_mapping")) result$connectivity_available <- FALSE
+          if (identical(stage, "pathway_enrichment")) result$pathway_available <- FALSE
           result$overall_status <- "completed_with_warning"
 
           rv$chemical_results[[chemical_key]] <- result
@@ -6278,7 +6682,6 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
 
             filtered_targets <- filter_comparative_targets(
               combined_targets,
-              set_mode = input$compare_set_mode,
               min_chemicals = input$compare_min_chemicals,
               common_only = input$compare_common_only,
               chemical_specific_only = input$compare_specific_only,
@@ -6330,12 +6733,9 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
               chemical_keys = keys
             )
 
-            connectivity_mat <- connectivity_matrix(
+            connectivity_mat <- prepare_comparative_connectivity_matrix(
               connectivity_long = connectivity_long,
-              top_n_global = input$connectivity_top_n_global,
-              top_n_per_chemical = input$connectivity_top_n_per_chemical,
-              min_shared_chemicals = input$connectivity_shared_min,
-              set_mode = input$compare_set_mode,
+              top_n_common = input$connectivity_top_n_common,
               similarity_cutoff = input$connectivity_similarity_cutoff,
               missing_as = input$connectivity_missing_as
             )
@@ -6349,6 +6749,7 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
               chemical_results = rv$chemical_results,
               chemical_keys = keys
             )
+            pathway_long <- group_comparative_pathways(pathway_long)
 
             pathway_facet <- prepare_pathway_facet_data(
               pathway_long = pathway_long,
@@ -6377,6 +6778,9 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
               target_score_matrix = score_matrix,
               target_profile_matrix = profile_matrix,
               moa_similarity = moa_similarity,
+              moa_signed = identical(input$moa_signed_mode, "signed"),
+              moa_cluster = isTRUE(input$moa_cluster),
+              moa_print_values = isTRUE(input$moa_print_values),
               connectivity_long = connectivity_long,
               connectivity_matrix = connectivity_mat,
               pathway_long = pathway_long,
@@ -6439,7 +6843,63 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
   observeEvent(input$run_comparative_analysis, {
     build_comparative_results()
   })
+observeEvent(input$replot_moa_similarity, {
+  tryCatch(
+    {
+      if (isTRUE(rv$comparative_active)) {
+        stop("Wait for comparative analysis to finish.")
+      }
 
+      results <- rv$comparative_results
+      targets <- results$filtered_targets
+
+      if (is.null(targets) || nrow(targets) == 0) {
+        stop(
+          "Build comparative analysis before replotting cosine similarity."
+        )
+      }
+
+      signed_mode <- identical(input$moa_signed_mode, "signed")
+
+      new_profile <- target_profile_matrix(
+        combined_targets = targets,
+        similarity_basis = input$moa_similarity_basis,
+        signed = signed_mode,
+        unspecified_direction = input$moa_unspecified_direction
+      )
+
+      if (nrow(new_profile) < 2 || ncol(new_profile) == 0) {
+        stop(
+          "The selected profile settings leave fewer than two ",
+          "chemicals with usable target profiles."
+        )
+      }
+
+      new_similarity <- cosine_similarity_matrix(new_profile)
+
+      # Update all related results together so plot, table, and CSV agree.
+      results$target_profile_matrix <- new_profile
+      results$moa_similarity <- new_similarity
+      results$moa_signed <- signed_mode
+      results$moa_cluster <- isTRUE(input$moa_cluster)
+      results$moa_print_values <- isTRUE(input$moa_print_values)
+
+      rv$comparative_results <- results
+
+      showNotification(
+        "Cosine similarity plot, table, and download updated.",
+        type = "message"
+      )
+    },
+    error = function(e) {
+      showNotification(
+        paste("Could not replot cosine similarity:", conditionMessage(e)),
+        type = "error",
+        duration = 12
+      )
+    }
+  )
+})
   output$comparative_status <- renderPrint({
     cat(rv$comparative_log)
 
@@ -6534,22 +6994,18 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
         "MOA similarity is unavailable because the selected chemical target profiles contain no non-zero comparable values."
       )
     )
-
-    similarity_plot <- make_similarity_heatmap(
+cat("\nSimilarity range:", range(similarity_matrix, na.rm = TRUE), "\n")
+cat(
+  "Signed mode used to build matrix:",
+  rv$comparative_results$moa_signed,
+  "\n"
+)
+print(round(similarity_matrix, 3))
+    make_similarity_plotly(
       similarity_matrix = similarity_matrix,
-      print_values = input$moa_print_values,
-      cluster = input$moa_cluster,
-      signed = identical(
-        input$moa_signed_mode,
-        "signed"
-      )
-    )
-
-    plotly::ggplotly(
-      similarity_plot,
-      tooltip = "text",
-      width = NULL,
-      height = 550
+      print_values = isTRUE(rv$comparative_results$moa_print_values),
+      cluster = isTRUE(rv$comparative_results$moa_cluster),
+      signed = isTRUE(rv$comparative_results$moa_signed)
     )
   })
 
@@ -6579,7 +7035,8 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
   })
 
   connectivity_heatmap_matrix <- eventReactive(
-    input$replot_connectivity_heatmap,
+    list(input$replot_connectivity_heatmap, rv$project_revision,
+         rv$comparative_results$completed_at),
     {
       connectivity_long <- rv$comparative_results$connectivity_long
 
@@ -6591,14 +7048,11 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
         )
       )
 
-      matrix <- connectivity_matrix(
+      matrix <- prepare_comparative_connectivity_matrix(
         connectivity_long = connectivity_long,
-        top_n_global = input$connectivity_top_n_global,
-        top_n_per_chemical = input$connectivity_top_n_per_chemical,
-        min_shared_chemicals = input$connectivity_shared_min,
-        set_mode = input$compare_set_mode,
-        similarity_cutoff = input$connectivity_similarity_cutoff,
-        missing_as = input$connectivity_missing_as
+        top_n_common = input$connectivity_top_n_common %||% rv$project_settings$connectivity_top_n_common %||% 20,
+        similarity_cutoff = input$connectivity_similarity_cutoff %||% rv$project_settings$connectivity_similarity_cutoff %||% 0,
+        missing_as = input$connectivity_missing_as %||% rv$project_settings$connectivity_missing_as %||% "NA"
       )
 
       validate(
@@ -6610,8 +7064,17 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
 
       matrix
     },
-    ignoreInit = TRUE
+    # Evaluate on first use so the heatmap and its CSV work without a manual replot.
+    ignoreInit = FALSE
   )
+
+  output$comparative_connectivity_heatmap_container <- renderUI({
+    matrix <- connectivity_heatmap_matrix()
+    req(nrow(matrix) > 0, ncol(matrix) > 0)
+    plotOutput("comparative_connectivity_heatmap",
+               width = paste0(connectivity_heatmap_width(matrix), "px"),
+               height = "650px")
+  })
 
   output$comparative_connectivity_heatmap <- renderPlot({
     matrix <- connectivity_heatmap_matrix()
@@ -6632,7 +7095,8 @@ rv$ctd_targets <- result$user_ctd_evidence %||%
     )
   })
 comparative_pathway_plot_data <- eventReactive(
-  input$replot_comparative_pathways,
+  list(input$replot_comparative_pathways, input$comparative_pathway_top_n,
+       input$comparative_pathway_mode, input$comparative_pathway_significance, rv$project_revision),
   {
     pathway_long <- rv$comparative_results$pathway_long
 
@@ -6644,12 +7108,16 @@ comparative_pathway_plot_data <- eventReactive(
       )
     )
 
+    saved <- rv$project_settings
     pathway_data <- prepare_pathway_facet_data(
       pathway_long = pathway_long,
-      top_n = input$comparative_pathway_top_n,
-      mode = input$comparative_pathway_mode,
-      significance = input$comparative_pathway_significance
+      top_n = if (!is.null(saved)) saved$comparative_pathway_top_n %||% 15 else input$comparative_pathway_top_n,
+      mode = if (!is.null(saved)) saved$comparative_pathway_mode %||% "all" else input$comparative_pathway_mode,
+      significance = if (!is.null(saved)) saved$comparative_pathway_significance %||% "p.adjust" else input$comparative_pathway_significance
     )
+    observeEvent(list(input$replot_comparative_pathways, input$comparative_pathway_top_n,
+                      input$comparative_pathway_mode, input$comparative_pathway_significance),
+                 { rv$project_settings <- NULL }, priority = 100, ignoreInit = TRUE)
 
     validate(
       need(
@@ -6663,7 +7131,15 @@ comparative_pathway_plot_data <- eventReactive(
   ignoreInit = TRUE
 )
 
-output$comparative_pathway_plot <- renderPlot({
+output$comparative_pathway_plot_container <- renderUI({
+  data <- comparative_pathway_plot_data()
+  req(nrow(data) > 0)
+  plotOutput("comparative_pathway_plot",
+             width = paste0(comparative_pathway_plot_width(data), "px"),
+             height = paste0(pathway_plot_height(data), "px"))
+})
+
+comparative_pathway_plot <- reactive({
   pathway_data <- comparative_pathway_plot_data()
 
   validate(
@@ -6674,16 +7150,11 @@ output$comparative_pathway_plot <- renderPlot({
     )
   )
 
-  # Positional second argument avoids historical free_x/free_y
-  # helper-function mismatches.
   make_pathway_facet_plot(
-    pathway_data,
-    identical(
-      input$comparative_pathway_scale,
-      "free"
-    )
+    pathway_data
   )
 })
+output$comparative_pathway_plot <- renderPlot({ comparative_pathway_plot() })
   output$target_overlap_plot <- renderPlot({
     data <- rv$comparative_results$filtered_targets
 
@@ -6824,7 +7295,29 @@ output$comparative_pathway_plot <- renderPlot({
       )
     }
   )
+output$download_common_targets <- downloadHandler(
+  filename = function() {
+    "common_targets.csv"
+  },
+  content = function(file) {
+    data <- rv$comparative_results$common_targets
 
+    req(!is.null(data), nrow(data) > 0)
+    readr::write_csv(data, file)
+  }
+)
+
+output$download_specific_targets <- downloadHandler(
+  filename = function() {
+    "chemical_specific_targets.csv"
+  },
+  content = function(file) {
+    data <- rv$comparative_results$specific_targets
+
+    req(!is.null(data), nrow(data) > 0)
+    readr::write_csv(data, file)
+  }
+)
   output$download_moa_similarity <- downloadHandler(
     filename = function() {
       "target_profile_moa_cosine_similarity.csv"
@@ -6859,7 +7352,7 @@ output$comparative_pathway_plot <- renderPlot({
       "chemical_connectivity_matrix.csv"
     },
     content = function(file) {
-      matrix <- rv$comparative_results$connectivity_matrix
+      matrix <- connectivity_heatmap_matrix()
 
       readr::write_csv(
         tibble::as_tibble(
@@ -6916,20 +7409,15 @@ output$comparative_pathway_plot <- renderPlot({
       )
     )
 
-    plot <- make_pathway_facet_plot(
-      pathway_data,
-      identical(
-        input$comparative_pathway_scale,
-        "free"
-      )
-    )
+    plot <- comparative_pathway_plot()
 
     ggplot2::ggsave(
       filename = file,
       plot = plot,
-      width = 12,
-      height = 10,
-      dpi = 300
+      width = max(12, comparative_pathway_plot_width(pathway_data) / 100),
+      height = max(4, pathway_plot_height(pathway_data) / 100),
+      dpi = 150,
+      limitsize = FALSE
     )
   }
 )
@@ -6949,19 +7437,14 @@ output$comparative_pathway_plot <- renderPlot({
       )
     )
 
-    plot <- make_pathway_facet_plot(
-      pathway_data,
-      identical(
-        input$comparative_pathway_scale,
-        "free"
-      )
-    )
+    plot <- comparative_pathway_plot()
 
     ggplot2::ggsave(
       filename = file,
       plot = plot,
-      width = 12,
-      height = 10
+      width = max(12, comparative_pathway_plot_width(pathway_data) / 100),
+      height = max(4, pathway_plot_height(pathway_data) / 100),
+      limitsize = FALSE
     )
   }
 )
@@ -7061,6 +7544,9 @@ output$comparative_pathway_plot <- renderPlot({
         result$connectivity <- NULL
         result$pathway_object <- NULL
         result$pathway_table <- tibble::tibble()
+        result$connectivity_available <- FALSE
+        result$pathway_available <- FALSE
+        result$extraction_ready <- FALSE
         result$connectivity_compounds <- tibble::tibble()
         result$connectivity_targets <- tibble::tibble()
         result$pathway_targets <- tibble::tibble()
@@ -7242,6 +7728,8 @@ if (identical(signature_mode, "DESeq2-only")) {
           consensus_cell_line = cell_line,
           paired = input$drugfindr_paired
         )
+        result$connectivity_available <- TRUE
+        result$extraction_ready <- FALSE
 
         # Must rerun target extraction/scoring after changing connectivity.
         result$connectivity_compounds <- tibble::tibble()
@@ -7285,15 +7773,11 @@ if (identical(signature_mode, "DESeq2-only")) {
           uploaded
         )
 
-        if (nrow(positive_connectivity) == 0) {
-          stop(
-            "No positive similarity results were present in the uploaded connectivity file."
-          )
-        }
-
         result <- ensure_chemical_result(selected_key)
 
         result$connectivity <- positive_connectivity
+        result$connectivity_available <- TRUE
+        result$extraction_ready <- FALSE
         result$connectivity_compounds <- tibble::tibble()
         result$connectivity_targets <- tibble::tibble()
         result$scored_targets <- tibble::tibble()
@@ -7551,6 +8035,18 @@ output$connectivity_plot <- renderPlotly({
         result$pathway_table <- enrich_result_to_table(
           pathway_object
         )
+        if (nrow(result$pathway_table) > 0) {
+          result$pathway_table$pathway_namespace <- input$pathway_database
+          result$pathway_table$pathway_ontology <- if (identical(input$pathway_database, "GO")) input$go_ontology %||% "BP" else ""
+          result$pathway_table$pathway_direction <- input$pathway_direction %||% "all"
+          result$pathway_table <- annotate_pathway_groups(
+            result$pathway_table, input$pathway_database,
+            if (identical(input$pathway_database, "GO")) input$go_ontology %||% "BP" else "",
+            input$pathway_direction %||% "all"
+          )
+        }
+        result$pathway_available <- TRUE
+        result$extraction_ready <- FALSE
 
         # Must rerun pathway target extraction/scoring after changing pathways.
         result$pathway_targets <- tibble::tibble()
@@ -7577,113 +8073,36 @@ output$connectivity_plot <- renderPlotly({
     cat(rv$pathway_log)
   })
 
-  output$pathway_dotplot <- renderPlot({
-    # Retain the existing enrichplot output for one selected chemical.
-    if (!display_all_chemicals()) {
-      req(rv$pathway_obj)
-
-      validate(
-        need(
-          requireNamespace(
-            "enrichplot",
-            quietly = TRUE
-          ),
-          "Package 'enrichplot' is required."
-        ),
-
-        need(
-          !is.null(rv$pathway) && nrow(rv$pathway) > 0,
-          "No retained pathways are available to plot."
-        )
-      )
-
-      return(
-        enrichplot::dotplot(
-          rv$pathway_obj,
-          showCategory = input$dotplot_n
-        ) +
-          ggplot2::ggtitle(
-            "Pathway enrichment"
-          )
-      )
+  grouped_pathway_plot_data <- reactive({
+    keys <- if (display_all_chemicals()) available_result_keys() else input$display_chemical_key
+    data <- combine_pathway_results(rv$chemical_results, keys)
+    validate(need(nrow(data) > 0, "No retained pathways are available to plot."))
+    significance <- switch(input$pathway_significance %||% "adjusted",
+                           adjusted = "p.adjust", qvalue = "qvalue", raw = "pvalue")
+    data <- prepare_pathway_facet_data(data, top_n = input$dotplot_n,
+                                       significance = significance)
+    validate(need(nrow(data) > 0, "No pathways have usable significance and gene ratios."))
+    data
+  })
+  output$pathway_dotplot_container <- renderUI({
+    height <- if (display_all_chemicals()) {
+      pathway_plot_height(grouped_pathway_plot_data())
+    } else {
+      result <- selected_stored_result()
+      req(!is.null(result), !is.null(result$pathway_object), nrow(result$pathway_table) > 0)
+      terms <- result$pathway_table
+      names(terms)[names(terms) == "id"] <- "pathway_id"
+      pathway_plot_height(utils::head(terms, input$dotplot_n))
     }
-
-    plot_data <- pathway_plot_data()
-
-    validate(
-      need(
-        nrow(plot_data) > 0,
-        "No pathway enrichment results are available across completed chemicals."
-      )
-    )
-
-    # Construct a chemical-specific factor so each facet can retain
-    # independently ordered pathway labels.
-    plot_data <- plot_data |>
-      dplyr::group_by(
-        chemical_key,
-        chemical_name
-      ) |>
-      dplyr::arrange(
-        neg_log10_significance,
-        .by_group = TRUE
-      ) |>
-      dplyr::mutate(
-        pathway_plot = paste(
-          pathway,
-          chemical_key,
-          sep = "___"
-        )
-      ) |>
-      dplyr::ungroup()
-
-    ggplot2::ggplot(
-      plot_data,
-      ggplot2::aes(
-        x = neg_log10_significance,
-        y = stats::reorder(
-          pathway_plot,
-          neg_log10_significance
-        ),
-        size = gene_count,
-        color = neg_log10_significance
-      )
-    ) +
-      ggplot2::geom_point(
-        alpha = 0.85
-      ) +
-      ggplot2::facet_grid(
-        chemical_name ~ .,
-        scales = "free_x",
-        space = "free_x"
-      ) +
-      ggplot2::scale_y_discrete(
-        labels = function(x) {
-          sub("___.*$", "", x)
-        }
-      ) +
-      ggplot2::scale_color_gradient(
-        low = "#74A9CF",
-        high = "#045A8D"
-      ) +
-      ggplot2::theme_bw() +
-      ggplot2::labs(
-        x = "-log10(pathway significance)",
-        y = "Pathway",
-        size = "Gene count",
-        color = "-log10(significance)",
-        title = "Top enriched pathways by chemical"
-      ) +
-      ggplot2::theme(
-        strip.text.y = ggplot2::element_text(
-          angle = 0,
-          face = "bold"
-        ),
-        axis.text.y = ggplot2::element_text(
-          size = 8
-        ),
-        panel.grid.major.y = ggplot2::element_blank()
-      )
+    plotOutput("pathway_dotplot", height = paste0(height, "px"))
+  })
+  output$pathway_dotplot <- renderPlot({
+    if (!display_all_chemicals()) {
+      result <- selected_stored_result()
+      req(!is.null(result), !is.null(result$pathway_object), nrow(result$pathway_table) > 0)
+      return(make_individual_pathway_plot(result$pathway_object, result$pathway_table, input$dotplot_n))
+    }
+    make_pathway_facet_plot(grouped_pathway_plot_data(), free_x = FALSE)
   })
   output$pathway_table <- renderDT({
     if (display_all_chemicals()) {
@@ -7731,14 +8150,70 @@ output$connectivity_plot <- renderPlotly({
   # Target extraction
   # ----------------------------------------------------------
 
+  collect_uploaded_ctd <- function() {
+    if (is.null(rv$ctd_input)) return(list(records = tibble::tibble(), errors = character()))
+    tables <- list()
+    errors <- character()
+    for (sheet in names(rv$ctd_input$tables)) {
+      parsed <- tryCatch(extract_ctd_targets(rv$ctd_input$tables[[sheet]]), error = function(e) e)
+      if (inherits(parsed, "error")) {
+        errors <- c(errors, paste("CTD worksheet", sheet, ":", conditionMessage(parsed)))
+      } else {
+        parsed$ctd_worksheet <- sheet
+        tables[[sheet]] <- parsed
+      }
+    }
+    records <- dplyr::bind_rows(tables)
+    if (nrow(records)) {
+      records <- records |>
+        dplyr::group_by(dplyr::across(-ctd_worksheet)) |>
+        dplyr::summarise(ctd_worksheet = paste(sort(unique(ctd_worksheet)), collapse = "; "),
+                         .groups = "drop")
+    }
+    list(records = records, errors = errors)
+  }
+
+  observeEvent(input$lookup_pubchem, {
+    keys <- selected_stage_keys()
+    validate(need(length(keys) > 0, "Select at least one experimental chemical."))
+    pool <- collect_uploaded_ctd()
+    for (key in keys) {
+      name <- chemical_name_lookup()[[key]]
+      lookup <- tryCatch({
+        identity <- pubchem_identity(name)
+        resolve_ctd_identity(pool$records, name, identity)
+      }, error = function(e) e)
+      if (inherits(lookup, "error")) {
+        ambiguous <- inherits(lookup, "pubchem_ambiguous")
+        lookup_error <- conditionMessage(lookup)
+        lookup <- resolve_ctd_identity(pool$records, name)
+        if (ambiguous) lookup$records <- lookup$records[0, , drop = FALSE]
+        lookup$unresolved <- TRUE
+        lookup$warnings <- c(lookup$warnings, paste("PubChem lookup failed:", lookup_error))
+      }
+      lookup$warnings <- unique(c(lookup$warnings, pool$errors))
+      lookup$unresolved <- lookup$unresolved || length(pool$errors) > 0
+      rv$identity_matches[[key]] <- lookup
+      result <- ensure_chemical_result(key)
+      result$extraction_ready <- FALSE
+      result$scored_targets <- tibble::tibble()
+      rv$chemical_results[[key]] <- result
+      rv$scored_targets <- NULL
+      if (length(lookup$warnings)) {
+        showNotification(paste(name, paste(lookup$warnings, collapse = " | ")),
+                         type = "warning", duration = 15)
+      } else {
+        showNotification(paste("PubChem identity resolved for", name), type = "message")
+      }
+    }
+  })
+
   run_target_extraction_stage <- function(chemical_keys) {
     run_stage_for_chemicals(
       chemical_keys = chemical_keys,
       stage = "target_extraction",
       stage_label = "Target extraction",
       stage_function = function(chemical_key, result) {
-        inputs <- get_chemical_inputs(chemical_key)
-
         if (
           is.null(result$signature) ||
             nrow(result$signature) == 0
@@ -7746,88 +8221,30 @@ output$connectivity_plot <- renderPlotly({
           stop("Build a signature before extracting targets.")
         }
 
-        ctd_records <- tibble::tibble()
-        user_ctd_evidence <- tibble::tibble()
-        result$exploratory <- FALSE
-        
-        if (is.null(inputs$ctd) || nrow(inputs$ctd) == 0) {
-          result$exploratory <- TRUE
-
-          set_stage_status(
-            chemical_key,
-            "reference_evidence",
-            "skipped",
-            "No CTD table is available. The target result remains exploratory."
-          )
-        } else {
-          set_stage_status(
-            chemical_key,
-            "reference_evidence",
-            "running",
-            "Parsing CTD reference evidence."
-          )
-
-          ctd_result <- tryCatch(
-            extract_ctd_targets(inputs$ctd),
-            error = function(e) e
-          )
-
-          if (inherits(ctd_result, "error")) {
-            result$exploratory <- TRUE
-            result$errors$reference_evidence <- ctd_result$message
-
-            set_stage_status(
-              chemical_key,
-              "reference_evidence",
-              "failed",
-              error_message = ctd_result$message
-            )
-          } else {
-            ctd_records <- ctd_result
-
-            # Keep only evidence for the selected experimental chemical in the
-            # legacy "Matched CTD chemical-gene evidence" display table.
-            #
-            # This is intentionally separate from any global CTD perturbagen
-            # reference database used to map connectivity compounds.
-            experimental_chemical_key <- normalize_chemical_name(
-              result$chemical_name
-            )
-
-            user_ctd_evidence <- ctd_records |>
-              dplyr::filter(
-                chemical_key == experimental_chemical_key
-              )
-
-            if (nrow(user_ctd_evidence) == 0) {
-              result$warnings <- unique(
-                c(
-                  result$warnings,
-                  paste(
-                    "The uploaded CTD worksheet was parsed, but no CTD records ",
-                    "matched the selected experimental chemical name:",
-                    result$chemical_name
-                  )
-                )
-              )
-            }
-
-            set_stage_status(
-              chemical_key,
-              "reference_evidence",
-              "completed",
-              paste(
-                nrow(ctd_records),
-                "CTD chemical-gene records parsed;",
-                nrow(user_ctd_evidence),
-                "record(s) matched the experimental chemical."
-              )
-            )
-          }
+        pool <- collect_uploaded_ctd()
+        identity <- rv$identity_matches[[chemical_key]]
+        if (is.null(identity)) {
+          identity <- resolve_ctd_identity(pool$records, result$chemical_name)
+          identity$warnings <- unique(c(identity$warnings, pool$errors))
+          identity$unresolved <- identity$unresolved || length(pool$errors) > 0
         }
+        user_ctd_evidence <- identity$records
+        result$ctd_available <- nrow(user_ctd_evidence) > 0
+        result$exploratory <- identical(result$signature_mode, "DESeq2-only") ||
+          identity$unresolved || !result$ctd_available
+        result$warnings <- setdiff(result$warnings, result$ctd_warnings %||% character())
+        result$ctd_warnings <- identity$warnings
+        result$warnings <- unique(c(result$warnings, identity$warnings))
+        set_stage_status(
+          chemical_key, "reference_evidence",
+          if (result$ctd_available && !identity$unresolved) "completed" else "completed_with_warning",
+          message = paste(nrow(user_ctd_evidence), "uploaded CTD records matched the experimental chemical."),
+          warning = if (length(identity$warnings)) paste(identity$warnings, collapse = " | ") else NULL
+        )
 
         connectivity_compounds <- if (
-          is.null(result$connectivity) ||
+          !isTRUE(result$connectivity_available) ||
+            is.null(result$connectivity) ||
             nrow(result$connectivity) == 0
         ) {
           tibble::tibble()
@@ -7838,7 +8255,7 @@ output$connectivity_plot <- renderPlotly({
         }
 
         pathway_targets <- extract_pathway_targets(
-          result$pathway_table
+          if (isTRUE(result$pathway_available)) result$pathway_table else NULL
         )
 
         connectivity_targets <- map_connectivity_compounds_to_ctd(
@@ -7871,13 +8288,13 @@ output$connectivity_plot <- renderPlotly({
         result$connectivity_targets <- connectivity_targets
         result$pathway_targets <- pathway_targets
 
-        # Global perturbagen-reference CTD evidence remains available for
-        # connectivity-supported target logic/scoring.
+        # This reference is used only for mapping connectivity compounds.
         result$reference_evidence <- matched_reference_evidence
 
         # User-uploaded CTD evidence for the experimental chemical itself is
         # retained separately for display in the Target tab.
         result$user_ctd_evidence <- user_ctd_evidence
+        result$extraction_ready <- TRUE
 
         result$scored_targets <- tibble::tibble()
 
@@ -7972,6 +8389,10 @@ run_scoring_stage <- function(chemical_keys) {
         )
       }
 
+      if (!isTRUE(result$extraction_ready)) {
+        stop("Run target extraction after changing inputs, identity, connectivity, or pathways.")
+      }
+
       weight_sum <- input$w_connectivity +
         input$w_pathway +
         input$w_ctd +
@@ -7983,8 +8404,7 @@ run_scoring_stage <- function(chemical_keys) {
         )
       }
 
-      # CTD/reference evidence is optional. Empty evidence is valid.
-      ctd_evidence <- result$reference_evidence %||%
+      ctd_evidence <- result$user_ctd_evidence %||%
         tibble::tibble()
 
       result$scored_targets <- score_targets(
@@ -8001,12 +8421,22 @@ run_scoring_stage <- function(chemical_keys) {
         w_connectivity = input$w_connectivity / weight_sum,
         w_pathway = input$w_pathway / weight_sum,
         w_ctd = input$w_ctd / weight_sum,
-        w_transcriptomic = input$w_transcriptomic / weight_sum
+        w_transcriptomic = input$w_transcriptomic / weight_sum,
+        available = c(
+          connectivity = isTRUE(result$connectivity_available) && nrow(ctd_perturbagen_reference) > 0,
+          pathway = isTRUE(result$pathway_available),
+          ctd = isTRUE(result$ctd_available),
+          transcriptomic = TRUE
+        )
       )
 
-      # Retain exploratory labeling if CTD evidence is absent.
-      result$exploratory <- is.null(ctd_evidence) ||
-        nrow(ctd_evidence) == 0
+      if (any(result$scored_targets$n_unscored_pathways > 0)) {
+        result$exploratory <- TRUE
+        result$warnings <- unique(c(result$warnings,
+          "Some pathways lacked usable significance and were excluded from scoring; results are exploratory."))
+        warning("Some pathways lacked usable significance and were excluded from scoring; results are exploratory.")
+      }
+      result$scored_targets$exploratory <- isTRUE(result$exploratory)
 
       if (nrow(result$scored_targets) == 0) {
         warning(
@@ -8416,7 +8846,8 @@ format_ranked_target_results <- function(
 
         ranked_target_results <-
           format_ranked_target_results(
-            rv$scored_targets
+            rv$scored_targets,
+            chemical_name = selected_stored_result()$chemical_name
           )
 
         readr::write_csv(

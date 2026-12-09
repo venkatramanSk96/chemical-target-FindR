@@ -370,6 +370,17 @@ target_profile_matrix <- function(
   unspecified_direction = c("unsigned", "zero", "exclude")
 ) {
   similarity_basis <- match.arg(similarity_basis)
+  # Backward compatibility: current Phase 3/rolled-back scoring uses
+# ctd_component, while comparative analysis uses the standardized
+# reference_component name.
+if (
+  identical(similarity_basis, "reference_component") &&
+    !"reference_component" %in% names(combined_targets) &&
+    "ctd_component" %in% names(combined_targets)
+) {
+  combined_targets$reference_component <-
+    combined_targets$ctd_component
+}
   unspecified_direction <- match.arg(unspecified_direction)
 
   data <- combined_targets
@@ -497,76 +508,165 @@ combine_connectivity_results <- function(
 
 connectivity_matrix <- function(
   connectivity_long,
-  top_n_global = NULL,
-  top_n_per_chemical = NULL,
-  min_shared_chemicals = 1,
-  set_mode = c("union", "intersection"),
+  chemical_keys,
+  top_n_common = 20,
+  fallback_n = 20,
   similarity_cutoff = 0,
   missing_as = c("NA", "zero")
 ) {
-  set_mode <- match.arg(set_mode)
   missing_as <- match.arg(missing_as)
 
-  if (is.null(connectivity_long) || nrow(connectivity_long) == 0) {
-    return(matrix(numeric(), 0, 0))
+  chemical_keys <- unique(as.character(chemical_keys))
+  chemical_keys <- chemical_keys[
+    !is.na(chemical_keys) & chemical_keys != ""
+  ]
+
+  empty_matrix <- function() {
+    matrix(
+      numeric(),
+      nrow = length(chemical_keys),
+      ncol = 0,
+      dimnames = list(chemical_keys, character())
+    )
   }
 
-  data <- connectivity_long |>
-    dplyr::filter(similarity >= similarity_cutoff) |>
-    dplyr::group_by(chemical_key, connectivity_target) |>
-    dplyr::summarise(similarity = max(similarity), .groups = "drop")
-
-  if (!is.null(top_n_per_chemical) && top_n_per_chemical > 0) {
-    data <- data |>
-      dplyr::group_by(chemical_key) |>
-      dplyr::arrange(dplyr::desc(similarity), .by_group = TRUE) |>
-      dplyr::slice_head(n = top_n_per_chemical) |>
-      dplyr::ungroup()
+  if (
+    length(chemical_keys) == 0 ||
+      is.null(connectivity_long) ||
+      nrow(connectivity_long) == 0
+  ) {
+    return(empty_matrix())
   }
 
-  if (!is.null(top_n_global) && top_n_global > 0) {
-    allowed <- data |>
-      dplyr::group_by(connectivity_target) |>
-      dplyr::summarise(similarity = max(similarity), .groups = "drop") |>
-      dplyr::arrange(dplyr::desc(similarity)) |>
-      dplyr::slice_head(n = top_n_global) |>
-      dplyr::pull(connectivity_target)
+  required <- c(
+    "chemical_key",
+    "connectivity_target",
+    "similarity"
+  )
+  missing_columns <- setdiff(required, names(connectivity_long))
 
-    data <- data |>
-      dplyr::filter(connectivity_target %in% allowed)
+  if (length(missing_columns) > 0) {
+    stop(
+      "Connectivity data are missing: ",
+      paste(missing_columns, collapse = ", ")
+    )
   }
 
-  n_chemicals <- dplyr::n_distinct(data$chemical_key)
+  eligible <- connectivity_long |>
+    dplyr::transmute(
+      chemical_key = as.character(.data$chemical_key),
+      display_name = stringr::str_squish(
+        as.character(.data$connectivity_target)
+      ),
+      similarity = suppressWarnings(
+        as.numeric(as.character(.data$similarity))
+      )
+    ) |>
+    dplyr::filter(
+      chemical_key %in% chemical_keys,
+      !is.na(display_name),
+      display_name != "",
+      is.finite(similarity),
+      similarity > 0,
+      similarity >= similarity_cutoff
+    ) |>
+    dplyr::mutate(
+      # Match differences in case and whitespace only.
+      # Do not automatically equate different drug synonyms.
+      perturbagen_key = stringr::str_to_lower(display_name)
+    )
 
-  target_counts <- data |>
-    dplyr::count(connectivity_target, name = "n_chemicals")
+  if (nrow(eligible) == 0) {
+    return(empty_matrix())
+  }
 
-  if (set_mode == "intersection") {
-    keep_targets <- target_counts |>
-      dplyr::filter(n_chemicals == n_chemicals) |>
-      dplyr::pull(connectivity_target)
+  # Complete, eligible scores: never truncate these before
+  # populating the heatmap.
+  full_scores <- eligible |>
+    dplyr::group_by(chemical_key, perturbagen_key) |>
+    dplyr::summarise(
+      similarity = max(similarity),
+      .groups = "drop"
+    )
+
+  ranked_hits <- full_scores |>
+    dplyr::group_by(perturbagen_key) |>
+    dplyr::summarise(
+      n_chemicals = dplyr::n_distinct(chemical_key),
+      best_similarity = max(similarity),
+      mean_similarity = mean(similarity),
+      .groups = "drop"
+    )
+
+  common_hits <- ranked_hits |>
+    dplyr::filter(n_chemicals >= 2L) |>
+    dplyr::arrange(
+      dplyr::desc(n_chemicals),
+      dplyr::desc(mean_similarity),
+      dplyr::desc(best_similarity),
+      perturbagen_key
+    )
+
+  if (nrow(common_hits) > 0) {
+    if (
+      length(top_n_common) != 1 ||
+        is.na(top_n_common) ||
+        top_n_common < 1
+    ) {
+      stop("top_n_common must be a positive number.")
+    }
+
+    selected <- common_hits |>
+      dplyr::slice_head(n = as.integer(top_n_common)) |>
+      dplyr::pull(perturbagen_key)
+
+    selection_mode <- "common"
   } else {
-    keep_targets <- target_counts |>
-      dplyr::filter(n_chemicals >= min_shared_chemicals) |>
-      dplyr::pull(connectivity_target)
-  }
+    # No shared perturbagens: show the strongest 20 overall.
+    selected <- ranked_hits |>
+      dplyr::arrange(
+        dplyr::desc(best_similarity),
+        perturbagen_key
+      ) |>
+      dplyr::slice_head(n = as.integer(fallback_n)) |>
+      dplyr::pull(perturbagen_key)
 
-  data <- data |>
-    dplyr::filter(connectivity_target %in% keep_targets)
+    selection_mode <- "fallback_top"
+  }
 
   fill_value <- if (missing_as == "zero") 0 else NA_real_
 
-  wide <- data |>
-    tidyr::pivot_wider(
-      names_from = connectivity_target,
-      values_from = similarity,
-      values_fill = fill_value
-    )
+  mat <- matrix(
+    fill_value,
+    nrow = length(chemical_keys),
+    ncol = length(selected),
+    dimnames = list(chemical_keys, selected)
+  )
 
-  mat <- as.matrix(wide[, setdiff(names(wide), "chemical_key"), drop = FALSE])
-  rownames(mat) <- wide$chemical_key
-  storage.mode(mat) <- "numeric"
+  selected_scores <- full_scores |>
+    dplyr::filter(perturbagen_key %in% selected)
 
+  mat[cbind(
+    match(selected_scores$chemical_key, chemical_keys),
+    match(selected_scores$perturbagen_key, selected)
+  )] <- selected_scores$similarity
+
+  # Give columns readable names, choosing the name associated
+  # with the highest eligible score for each matching key.
+  labels <- eligible |>
+    dplyr::arrange(
+      dplyr::desc(similarity),
+      display_name
+    ) |>
+    dplyr::distinct(perturbagen_key, .keep_all = TRUE)
+
+  colnames(mat) <- make.unique(
+    labels$display_name[
+      match(selected, labels$perturbagen_key)
+    ]
+  )
+
+  attr(mat, "selection_mode") <- selection_mode
   mat
 }
 

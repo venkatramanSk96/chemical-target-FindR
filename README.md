@@ -114,7 +114,7 @@ These normalize approximately to:
 - lead_acetate
 
 #### Optional experimental-chemical CTD workbook
-An optional CTD workbook can contain direct CTD chemical-gene evidence for each experimental chemical.
+An optional CTD workbook can contain CTD chemical-gene evidence for each experimental chemical.
 
 For multi-chemical CTD workbooks:
 
@@ -132,9 +132,99 @@ CTD records should contain, when available:
 
 The app can still build signatures, run pathway enrichment, perform connectivity mapping, and score transcriptomic/pathway evidence without an uploaded CTD workbook. Results without CTD evidence are labeled exploratory.
 
+### Scoring and chemical identity
+
+For each gene, the pathway raw score is the sum over supported pathway groups
+of the mean `-log10(FDR)` of the gene's distinct supported pathways in each
+group, using the raw p-value when FDR is absent. For example, three related
+pathways with scores 2, 4 and 6 contribute 4; an unrelated pathway scoring 3
+brings the total to 7. Individual terms and the previous ungrouped raw score
+remain in the output. Invalid or missing significance is excluded,
+but remains visible in pathway evidence; affected results are exploratory.
+Zero or underflowed probabilities are capped at R's smallest positive normal
+number. Conflicting duplicate pathway values generate a warning and use the
+strongest usable value.
+
+GO terms are grouped separately for each chemical, ontology and direction,
+before top-N display, by complete-linkage clustering of Jaccard similarities
+of full human GOALL gene sets in the installed annotation snapshot (threshold
+0.25). Versioned reference provenance appears in pathway evidence. Unsupported
+databases and terms lacking full membership are explicitly marked ungrouped and
+treated as distinct pathways. Groups describe annotation overlap, not biological
+equivalence; nested pathways, annotation coverage and group size affect results.
+Adding a weaker term can lower a group's mean, and related pathways with disjoint
+gene sets may be separated. The individual plot uses the scoring groups.
+For the comparative plot, the union of retained pathways is regrouped with the
+same reference rule, separately by namespace, ontology and direction; group
+rows are shared across chemical columns with a common GeneRatio scale. This
+display-only regrouping does not change scoring. At most N distinct pathway rows
+are shown in total; blank cells have no displayed term. Group counts include retained
+members before top-N selection; unsupported references remain distinct and
+explicitly labeled.
+
+Top-N changes update comparative plots and downloads immediately. N is a global
+limit on distinct pathway rows across all chemicals and groups. Terms are ranked
+by their best significance in any chemical (ties: present in more chemicals,
+then term identifier). For each selected term, every chemical with a qualifying
+value is plotted, so values are not dropped. A chemical whose terms are all less
+significant than other chemicals' terms may have no displayed rows; use the
+per-chemical tables or the common/specific selection modes to inspect it.
+
+### Saving and loading analysis projects
+
+Use **Save project** on Upload to download a versioned data-only gzip-compressed JSON file
+(`.json.gz`; older plain `.json` projects still load). Saving a large project can
+take up to a minute, and other buttons wait until it finishes.
+The project section shows actual preparation, verification and loading stages;
+the browser controls the download once the file is prepared. The file picker
+shows upload progress before loading.
+It includes parsed inputs (not original workbook bytes or temporary paths),
+harmonized tables, settings, chemical results and comparative data. Keep this
+file private: it contains your analysis data. No external service is used.
+Select a project file, click **Load project**, then confirm replacement in the
+dialog to restore and continue. Save your current project first; loading replaces it. Active
+analyses must finish before saving or loading. Interrupted stages must be rerun,
+not resumed midway. Dependency-version differences are reported; pathway
+objects require compatible installed packages. Invalid formats are rejected
+before replacement. Project files are JSON, not executable R workspace files.
+Large projects can exceed 100 MB and take several minutes to save or load.
+The current loader accepts files up to 200 MB. The stored chemical identities
+are restored from the parsed manifests, not by reopening prior file-upload paths.
+
+The connectivity raw score is the number of distinct mapped compounds
+multiplied by their mean positive similarity. Duplicate compound–gene
+observations use the strongest similarity. The local CTD reference maps those
+compounds to genes; similarity is a compound-level signal, not direct target
+binding. The separate CTD score uses only uploaded records matched to the
+experimental chemical, summing `log1p(reference count)` per record, weighted
+1 for curated and 0.25 for uncurated records.
+
+Pathway, connectivity and CTD raw scores are independently scaled within each
+chemical as `log1p(raw) / max(log1p(raw))`; an all-zero source stays zero.
+Transcriptomic scaling is unchanged. Selected weights are renormalized over
+sources that successfully ran or were available, not per gene. An available
+source with no hit contributes zero; an unavailable source receives zero
+effective weight. Scoring fails if no positively weighted source is available.
+Downloads include raw scores, counts, effective weights and match provenance.
+
+Exact experimental-chemical names, CTD identifiers and CAS numbers can match
+uploaded CTD records, including records in otherwise unmatched worksheets.
+Optional **Look up selected chemicals in PubChem** sends the selected chemical
+names and candidate CTD aliases/identifiers to PubChem PUG REST. Lookup is
+never automatic. Alias matches require an unambiguous matching PubChem compound;
+conflicting or unresolved identities are skipped and flagged exploratory. On
+lookup failure, unambiguous exact matches are retained and the error is shown.
+Review match provenance, particularly for salts, mixtures and stereoisomers.
+DESeq2 and BMDExpress worksheet alignment is unchanged.
+
+Scores are relative prioritization measures, not probabilities or independent
+evidence counts. Pathways overlap, CTD associations need not represent direct
+binding, and heavily annotated compounds can affect many genes. Rankings change
+with the inputs and are normalized separately for each chemical.
+
 ## Recommended analysis sequence
 1. Upload DESeq2 and BMDExpress3 input files.
-2. Review worksheet alignment and select chemicals.
+2. Review worksheet alignment, select chemicals, and harmonize gene IDs on the Upload tab.
 3. Build BMD-filtered signatures.
 4. Run connectivity mapping or upload external connectivity results.
 5. Run pathway enrichment.

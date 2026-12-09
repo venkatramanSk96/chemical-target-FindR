@@ -15,6 +15,14 @@ empty_comparative_targets <- function() {
     pathway_component = numeric(),
     reference_component = numeric(),
     transcriptomic_component = numeric(),
+    effective_weight_connectivity = numeric(),
+    effective_weight_pathway = numeric(),
+    effective_weight_ctd = numeric(),
+    effective_weight_transcriptomic = numeric(),
+    available_connectivity = logical(),
+    available_pathway = logical(),
+    available_ctd = logical(),
+    available_transcriptomic = logical(),
     available_components = character(),
     exploratory_score = logical()
   )
@@ -96,6 +104,14 @@ combine_chemical_targets <- function(
             c("transcriptomic_component"),
             NA_real_
           )),
+          effective_weight_connectivity = as.numeric(safe_column(scored, "effective_weight_connectivity", NA_real_)),
+          effective_weight_pathway = as.numeric(safe_column(scored, "effective_weight_pathway", NA_real_)),
+          effective_weight_ctd = as.numeric(safe_column(scored, "effective_weight_ctd", NA_real_)),
+          effective_weight_transcriptomic = as.numeric(safe_column(scored, "effective_weight_transcriptomic", NA_real_)),
+          available_connectivity = as.logical(safe_column(scored, "available_connectivity", NA)),
+          available_pathway = as.logical(safe_column(scored, "available_pathway", NA)),
+          available_ctd = as.logical(safe_column(scored, "available_ctd", NA)),
+          available_transcriptomic = as.logical(safe_column(scored, "available_transcriptomic", NA)),
           exploratory_score = exploratory
         ) |>
         dplyr::filter(
@@ -113,14 +129,14 @@ combine_chemical_targets <- function(
           available_components = vapply(
             seq_len(dplyr::n()),
             function(i) {
-              names <- c(
-                connectivity_component = connectivity_component[[i]],
-                pathway_component = pathway_component[[i]],
-                reference_component = reference_component[[i]],
-                transcriptomic_component = transcriptomic_component[[i]]
+              present <- c(
+                connectivity_component = dplyr::coalesce(available_connectivity[[i]], !is.na(connectivity_component[[i]])),
+                pathway_component = dplyr::coalesce(available_pathway[[i]], !is.na(pathway_component[[i]])),
+                reference_component = dplyr::coalesce(available_ctd[[i]], !is.na(reference_component[[i]])),
+                transcriptomic_component = dplyr::coalesce(available_transcriptomic[[i]], !is.na(transcriptomic_component[[i]]))
               )
 
-              paste(names[!is.na(names)], collapse = ";")
+              paste(names(present)[present], collapse = ";")
             },
             character(1)
           )
@@ -597,6 +613,13 @@ combine_pathway_results <- function(
         chemical_key = chemical_key,
         pathway_id = as.character(id),
         description = as.character(description),
+        pathway_group_id = as.character(safe_column(data, c("pathway_group_id"), NA_character_)),
+        pathway_group_label = as.character(safe_column(data, c("pathway_group_label"), NA_character_)),
+        pathway_group_status = as.character(safe_column(data, c("pathway_group_status"), NA_character_)),
+        pathway_group_reference = as.character(safe_column(data, c("pathway_group_reference"), NA_character_)),
+        pathway_namespace = as.character(safe_column(data, c("pathway_namespace"), NA_character_)),
+        pathway_ontology = as.character(safe_column(data, c("pathway_ontology"), NA_character_)),
+        pathway_direction = as.character(safe_column(data, c("pathway_direction"), NA_character_)),
         GeneRatio = as.character(safe_column(
           data,
           c("gene_ratio", "generatio"),
@@ -642,39 +665,88 @@ prepare_pathway_facet_data <- function(
     return(tibble::tibble())
   }
 
+  if (length(top_n) != 1L || is.na(top_n) || !is.finite(top_n) ||
+      top_n < 1 || top_n != floor(top_n)) {
+    stop("Top N pathways must be a positive whole number.")
+  }
+  pathway_long <- add_pathway_group_tags(pathway_long)
+  for (column in c("pathway_namespace", "pathway_ontology", "pathway_direction")) {
+    if (!column %in% names(pathway_long)) pathway_long[[column]] <- ""
+    pathway_long[[column]][is.na(pathway_long[[column]])] <- ""
+  }
+  if (!"comparison_group_id" %in% names(pathway_long)) {
+    pathway_long <- group_comparative_pathways(pathway_long)
+  }
   data <- pathway_long |>
     dplyr::mutate(
+      pathway_key = paste(pathway_namespace, pathway_ontology, pathway_direction, pathway_id, sep = "::"),
       significance_value = as.numeric(.data[[significance]])
     ) |>
     dplyr::filter(
       !is.na(gene_ratio_numeric),
       !is.na(significance_value),
-      significance_value > 0
+      is.finite(significance_value),
+      significance_value >= 0,
+      significance_value <= 1
     )
 
   pathway_counts <- data |>
-    dplyr::count(pathway_id, name = "n_chemicals")
+    dplyr::distinct(pathway_key, chemical_key) |>
+    dplyr::count(pathway_key, name = "n_chemicals")
 
   if (mode == "common") {
     data <- data |>
-      dplyr::inner_join(pathway_counts, by = "pathway_id") |>
+      dplyr::inner_join(pathway_counts, by = "pathway_key") |>
       dplyr::filter(n_chemicals >= 2)
   }
 
   if (mode == "specific") {
     data <- data |>
-      dplyr::inner_join(pathway_counts, by = "pathway_id") |>
+      dplyr::inner_join(pathway_counts, by = "pathway_key") |>
       dplyr::filter(n_chemicals == 1)
   }
 
-  data |>
-    dplyr::group_by(chemical_key, chemical) |>
-    dplyr::arrange(significance_value, .by_group = TRUE) |>
+  data <- data |>
+    dplyr::arrange(chemical_key, pathway_key, significance_value, description) |>
+    dplyr::distinct(chemical_key, pathway_key, .keep_all = TRUE)
+  # Global row limit: rank distinct terms by their best significance in any chemical,
+  # then keep every chemical's qualifying observation for the selected terms.
+  selected <- data |>
+    dplyr::group_by(pathway_key) |>
+    dplyr::summarise(best_significance = min(significance_value),
+                     n_chemicals_observed = dplyr::n_distinct(chemical_key), .groups = "drop") |>
+    dplyr::arrange(best_significance, dplyr::desc(n_chemicals_observed), pathway_key) |>
     dplyr::slice_head(n = top_n) |>
-    dplyr::ungroup() |>
+    dplyr::pull(pathway_key)
+  data |>
+    dplyr::filter(pathway_key %in% selected) |>
+    dplyr::arrange(chemical_key, significance_value, pathway_key) |>
     dplyr::mutate(
-      neg_log10_significance = -log10(significance_value)
+      neg_log10_significance = -log10(pmax(significance_value, .Machine$double.xmin))
     )
+}
+
+add_pathway_group_tags <- function(data) {
+  for (column in c("pathway_group_id", "pathway_group_label", "pathway_group_status")) {
+    if (!column %in% names(data)) data[[column]] <- NA_character_
+  }
+  counts <- suppressWarnings(as.integer(sub(".*\\(([0-9]+) terms\\).*", "\\1",
+                                            data$pathway_group_label)))
+  grouped <- !is.na(data$pathway_group_id) & nzchar(data$pathway_group_id) &
+    !is.na(counts) & counts > 1 & !is.na(data$pathway_group_status) &
+    data$pathway_group_status == "full reference"
+  data$pathway_group_tag <- NA_character_
+  for (key in unique(data$chemical_key)) {
+    rows <- which(!is.na(data$chemical_key) & data$chemical_key == key & grouped)
+    if (length(rows)) {
+      ids <- sort(unique(data$pathway_group_id[rows]))
+      data$pathway_group_tag[rows] <- paste0("G", match(data$pathway_group_id[rows], ids))
+    }
+  }
+  unavailable <- is.na(data$pathway_group_status) |
+    data$pathway_group_status != "full reference"
+  data$pathway_group_tag[unavailable] <- "?"
+  data
 }
 
 pathway_score_matrix <- function(

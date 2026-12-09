@@ -107,22 +107,26 @@ make_similarity_heatmap <- function(
       )
     )
 
-  if (signed) {
+  if (isTRUE(signed)) {
     p <- p +
       ggplot2::scale_fill_gradient2(
-        low = "#B2182B",
-        mid = "white",
-        high = "#2166AC",
+        name = "Cosine similarity",
+        low = "#B2182B", # -1 = red
+        mid = "#FFFFFF", #  0 = white
+        high = "#2166AC", # +1 = blue
         midpoint = 0,
-        limits = limits,
+        limits = c(-1, 1),
+        breaks = c(-1, -0.5, 0, 0.5, 1),
         na.value = "grey85"
       )
   } else {
     p <- p +
       ggplot2::scale_fill_gradient(
-        low = "white",
-        high = "#2166AC",
-        limits = limits,
+        name = "Cosine similarity",
+        low = "#FFFFFF", # 0 = white
+        high = "#2166AC", # 1 = blue
+        limits = c(0, 1),
+        breaks = c(0, 0.25, 0.5, 0.75, 1),
         na.value = "grey85"
       )
   }
@@ -143,7 +147,95 @@ make_similarity_heatmap <- function(
 
   p
 }
+make_similarity_plotly <- function(
+  similarity_matrix,
+  print_values = TRUE,
+  cluster = TRUE,
+  signed = FALSE
+) {
+  order <- cluster_order(similarity_matrix, cluster)
 
+  mat <- similarity_matrix[
+    order,
+    order,
+    drop = FALSE
+  ]
+
+  color_scale <- if (isTRUE(signed)) {
+    list(
+      c(0, "#B2182B"), # -1: red
+      c(0.5, "#FFFFFF"), #  0: white
+      c(1, "#2166AC") # +1: blue
+    )
+  } else {
+    list(
+      c(0, "#FFFFFF"), # 0: white
+      c(1, "#2166AC") # 1: blue
+    )
+  }
+
+  p <- plotly::plot_ly(
+    x = colnames(mat),
+    y = rownames(mat),
+    z = unname(mat),
+    type = "heatmap",
+    colorscale = color_scale,
+    zmin = if (isTRUE(signed)) -1 else 0,
+    zmax = 1,
+    zsmooth = FALSE,
+    colorbar = list(title = "Cosine"),
+    hovertemplate = paste0(
+      "Chemical 1: %{y}",
+      "<br>Chemical 2: %{x}",
+      "<br>Cosine similarity: %{z:.4f}",
+      "<extra></extra>"
+    )
+  )
+
+  if (isTRUE(print_values)) {
+    cells <- expand.grid(
+      x = colnames(mat),
+      y = rownames(mat),
+      stringsAsFactors = FALSE
+    )
+
+    cells$value <- mat[cbind(
+      match(cells$y, rownames(mat)),
+      match(cells$x, colnames(mat))
+    )]
+
+    annotations <- lapply(seq_len(nrow(cells)), function(i) {
+      value <- cells$value[[i]]
+
+      list(
+        x = cells$x[[i]],
+        y = cells$y[[i]],
+        xref = "x",
+        yref = "y",
+        text = if (is.na(value)) "NA" else sprintf("%.3f", value),
+        showarrow = FALSE,
+        font = list(
+          size = 11,
+          color = if (!is.na(value) && abs(value) > 0.7) {
+            "white"
+          } else {
+            "black"
+          }
+        )
+      )
+    })
+  } else {
+    annotations <- list()
+  }
+
+  plotly::layout(
+    p,
+    title = "Target-profile / MOA cosine similarity",
+    xaxis = list(title = "", tickangle = -45),
+    yaxis = list(title = "", autorange = "reversed"),
+    annotations = annotations
+  )
+}
 make_connectivity_heatmap <- function(
   connectivity_matrix,
   cluster_rows = TRUE,
